@@ -2548,6 +2548,8 @@ void VulkanCreationInfo::Buffer::Init(VulkanResourceManager *resourceMan, Vulkan
   usage = GetBufferUsageFlags(pCreateInfo);
   size = pCreateInfo->size;
   gpuAddress = 0;
+  boundMemory = ResourceId();
+  memoryOffset = 0;
 
   mrq = origMrq;
 

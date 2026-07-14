@@ -1445,6 +1445,37 @@ ResultDetails ReplayController::SaveTexture(const TextureSave &saveData, const r
   return res;
 }
 
+ResultDetails ReplayController::SaveSingleActionCapture(uint32_t eventId, const rdcstr &path)
+{
+  CHECK_REPLAY_THREAD();
+
+  if(path.empty())
+    return RDResult(ResultCode::InvalidParameter, "The output path must not be empty");
+
+  ActionDescription *action = GetActionByEID(eventId);
+  if(action == NULL)
+    return RDResult(ResultCode::InvalidParameter,
+                    StringFormat::Fmt("Event %u does not identify an action", eventId));
+
+  const ActionFlags exportable = ActionFlags::Drawcall | ActionFlags::Dispatch |
+                                 ActionFlags::MeshDispatch | ActionFlags::Copy |
+                                 ActionFlags::Resolve | ActionFlags::Clear;
+
+  if(!(action->flags & exportable) || action->flags & ActionFlags::MultiAction)
+  {
+    return RDResult(ResultCode::InvalidParameter,
+                    StringFormat::Fmt("Event %u is not a single exportable action", eventId));
+  }
+
+  RDResult result = m_pDevice->CreateSingleActionCapture(eventId, path);
+
+  // Export implementations may move replay to the snapshot point. Restore the controller and all
+  // outputs to the selected event before returning to the UI.
+  SetFrameEvent(m_EventID, true);
+
+  return result;
+}
+
 rdcarray<PixelModification> ReplayController::PixelHistory(ResourceId target, uint32_t x, uint32_t y,
                                                            const Subresource &sub, CompType typeCast)
 {
@@ -2217,7 +2248,11 @@ RDResult ReplayController::PostCreateInit(IReplayDriver *device, RDCFile *rdc)
 
   GCNISA::CacheSupport(m_APIProps.pipelineType);
 
-  RDResult result = m_pDevice->ReadLogInitialisation(rdc, false);
+  // Vulkan single-action capture rewriting needs the byte payloads referenced by structured
+  // resource and command chunks. Other APIs can retain the lower-memory default.
+  const bool storeStructuredBuffers =
+      m_APIProps.pipelineType == GraphicsAPI::Vulkan && !m_APIProps.remoteReplay;
+  RDResult result = m_pDevice->ReadLogInitialisation(rdc, storeStructuredBuffers);
   FatalErrorCheck();
   if(m_FatalError != ResultCode::Succeeded)
     return m_FatalError;

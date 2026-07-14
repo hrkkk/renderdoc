@@ -1714,7 +1714,15 @@ bool WrappedVulkan::Serialise_vkBeginCommandBuffer(SerialiserType &ser, VkComman
           }
         }
 
-        ObjDisp(cmd)->BeginCommandBuffer(Unwrap(cmd), &unwrappedBeginInfo);
+        VkResult beginRet = ObjDisp(cmd)->BeginCommandBuffer(Unwrap(cmd), &unwrappedBeginInfo);
+        if(beginRet != VK_SUCCESS)
+        {
+          SET_ERROR_RESULT(m_FailedReplayResult, ResultCode::APIReplayFailed,
+                           "Failed beginning re-recorded command buffer %s (baked %s), VkResult: %s",
+                           ToStr(CommandBuffer).c_str(), ToStr(BakedCommandBuffer).c_str(),
+                           ToStr(beginRet).c_str());
+          return false;
+        }
       }
 
       // whenever a vkCmd command-building chunk asks for the command buffer, it
@@ -1800,7 +1808,15 @@ bool WrappedVulkan::Serialise_vkBeginCommandBuffer(SerialiserType &ser, VkComman
             uint32_t(m_StructuredFile->chunks.size() - 1);
       }
 
-      ObjDisp(device)->BeginCommandBuffer(Unwrap(cmd), &unwrappedBeginInfo);
+      VkResult beginRet = ObjDisp(device)->BeginCommandBuffer(Unwrap(cmd), &unwrappedBeginInfo);
+      if(beginRet != VK_SUCCESS)
+      {
+        SET_ERROR_RESULT(m_FailedReplayResult, ResultCode::APIReplayFailed,
+                         "Failed beginning baked command buffer %s from %s, VkResult: %s",
+                         ToStr(BakedCommandBuffer).c_str(), ToStr(CommandBuffer).c_str(),
+                         ToStr(beginRet).c_str());
+        return false;
+      }
     }
   }
 

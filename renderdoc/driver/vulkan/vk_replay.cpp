@@ -27,12 +27,15 @@
 #include <float.h>
 #include <math.h>
 #include <algorithm>
+#include <map>
+#include <set>
 #include "core/settings.h"
 #include "data/glsl_shaders.h"
 #include "driver/ihv/amd/amd_rgp.h"
 #include "driver/shaders/spirv/glslang_compile.h"
 #include "maths/formatpacking.h"
 #include "maths/matrix.h"
+#include "os/os_specific.h"
 #include "replay/dummy_driver.h"
 #include "serialise/rdcfile.h"
 #include "strings/string_utils.h"
@@ -49,6 +52,734 @@ RDOC_EXTERN_CONFIG(bool, Vulkan_Debug_SingleSubmitFlushing);
 static const char *SPIRVDisassemblyTarget = "SPIR-V (RenderDoc)";
 static const char *AMDShaderInfoTarget = "AMD_shader_info";
 static const char *KHRExecutablePropertiesTarget = "KHR_pipeline_executable_properties";
+
+namespace
+{
+struct BorrowedStructuredFile : public SDFile
+{
+  ~BorrowedStructuredFile()
+  {
+    // Chunks are duplicated and owned by this file, but opaque structured chunks refer to the
+    // source file's buffer table. Do not let SDFile delete those borrowed buffers.
+    buffers.clear();
+  }
+};
+
+void GatherDiscardedActionChunks(const rdcarray<ActionDescription> &actions, uint32_t selectedEvent,
+                                 std::set<uint32_t> &discarded)
+{
+  const ActionFlags physicalActions = ActionFlags::Drawcall | ActionFlags::Dispatch |
+                                      ActionFlags::MeshDispatch | ActionFlags::Copy |
+                                      ActionFlags::Resolve | ActionFlags::Clear |
+                                      ActionFlags::BeginPass | ActionFlags::EndPass |
+                                      ActionFlags::Present;
+
+  for(const ActionDescription &action : actions)
+  {
+    if(action.flags & physicalActions)
+    {
+      for(const APIEvent &event : action.events)
+      {
+        // ActionDescription::events also contains API calls leading up to the action. In
+        // particular the first action in a command buffer can own vkBeginCommandBuffer and state
+        // setup events. Only remove the chunk(s) that physically implement this action; deleting
+        // every associated event can leave the retained draw recording on an unbegun command
+        // buffer.
+        if(action.eventId != selectedEvent && event.eventId == action.eventId &&
+           event.chunkIndex != APIEvent::NoChunk)
+          discarded.insert(event.chunkIndex);
+      }
+    }
+
+    GatherDiscardedActionChunks(action.children, selectedEvent, discarded);
+  }
+}
+
+bool HasSharedActionChunk(const rdcarray<ActionDescription> &actions, uint32_t selectedEvent,
+                          const std::set<uint32_t> &selectedChunks)
+{
+  for(const ActionDescription &action : actions)
+  {
+    for(const APIEvent &event : action.events)
+    {
+      if(event.eventId != selectedEvent &&
+         selectedChunks.find(event.chunkIndex) != selectedChunks.end())
+        return true;
+    }
+
+    if(HasSharedActionChunk(action.children, selectedEvent, selectedChunks))
+      return true;
+  }
+
+  return false;
+}
+
+bool IsRenderPassBeginChunk(uint32_t chunkID)
+{
+  return chunkID == (uint32_t)VulkanChunk::vkCmdBeginRenderPass ||
+         chunkID == (uint32_t)VulkanChunk::vkCmdBeginRenderPass2 ||
+         chunkID == (uint32_t)VulkanChunk::vkCmdBeginRendering;
+}
+
+bool IsRenderPassEndChunk(uint32_t chunkID)
+{
+  return chunkID == (uint32_t)VulkanChunk::vkCmdEndRenderPass ||
+         chunkID == (uint32_t)VulkanChunk::vkCmdEndRenderPass2 ||
+         chunkID == (uint32_t)VulkanChunk::vkCmdEndRendering;
+}
+
+bool GatherRequiredPassBoundaryChunks(const ActionDescription *selected, const SDFile &source,
+                                      std::set<uint32_t> &required)
+{
+  const ActionDescription *action = selected->previous;
+  bool foundBegin = false;
+
+  while(action)
+  {
+    if(action->flags & (ActionFlags::BeginPass | ActionFlags::EndPass))
+    {
+      if((action->flags & ActionFlags::BeginPass) && !(action->flags & ActionFlags::EndPass))
+      {
+        for(const APIEvent &event : action->events)
+          if(event.chunkIndex != APIEvent::NoChunk && event.chunkIndex < source.chunks.size() &&
+             IsRenderPassBeginChunk(source.chunks[event.chunkIndex]->metadata.chunkID))
+          {
+            required.insert(event.chunkIndex);
+            foundBegin = true;
+          }
+        if(foundBegin)
+          break;
+      }
+    }
+
+    action = action->previous;
+  }
+
+  action = selected->next;
+  bool foundEnd = false;
+  while(action)
+  {
+    if(action->flags & (ActionFlags::BeginPass | ActionFlags::EndPass))
+    {
+      if((action->flags & ActionFlags::EndPass) && !(action->flags & ActionFlags::BeginPass))
+      {
+        for(const APIEvent &event : action->events)
+          if(event.chunkIndex != APIEvent::NoChunk && event.chunkIndex < source.chunks.size() &&
+             IsRenderPassEndChunk(source.chunks[event.chunkIndex]->metadata.chunkID))
+          {
+            required.insert(event.chunkIndex);
+            foundEnd = true;
+          }
+        if(foundEnd)
+          break;
+      }
+    }
+
+    action = action->next;
+  }
+
+  return foundBegin && foundEnd;
+}
+
+bool GatherRequiredCommandBufferChunks(SDFile &source, const std::set<uint32_t> &selectedChunks,
+                                       std::set<uint32_t> &required, ResourceId &commandBuffer,
+                                       ResourceId &bakedCommandBuffer)
+{
+  if(selectedChunks.empty())
+    return false;
+
+  commandBuffer = ResourceId();
+  bakedCommandBuffer = ResourceId();
+  size_t firstSelected = source.chunks.size();
+  size_t lastSelected = 0;
+  for(uint32_t chunkIndex : selectedChunks)
+  {
+    if(chunkIndex >= source.chunks.size())
+      return false;
+
+    SDObject *commandBufferObject = source.chunks[chunkIndex]->FindChild("commandBuffer");
+    if(commandBufferObject == NULL)
+      continue;
+
+    const ResourceId chunkCommandBuffer = commandBufferObject->AsResourceId();
+    if(commandBuffer != ResourceId() && commandBuffer != chunkCommandBuffer)
+      return false;
+
+    commandBuffer = chunkCommandBuffer;
+    firstSelected = RDCMIN(firstSelected, (size_t)chunkIndex);
+    lastSelected = RDCMAX(lastSelected, (size_t)chunkIndex);
+  }
+
+  if(commandBuffer == ResourceId() || firstSelected >= source.chunks.size())
+    return false;
+
+  bool foundBegin = false;
+  for(size_t i = firstSelected; i-- > 0;)
+  {
+    SDChunk *chunk = source.chunks[i];
+    if(chunk->metadata.chunkID != (uint32_t)VulkanChunk::vkBeginCommandBuffer)
+      continue;
+
+    SDObject *chunkCommandBuffer = chunk->FindChild("CommandBuffer");
+    if(chunkCommandBuffer && chunkCommandBuffer->AsResourceId() == commandBuffer)
+    {
+      SDObject *baked = chunk->FindChild("BakedCommandBuffer");
+      if(baked)
+        bakedCommandBuffer = baked->AsResourceId();
+      required.insert((uint32_t)i);
+      foundBegin = bakedCommandBuffer != ResourceId();
+      break;
+    }
+  }
+
+  if(!foundBegin)
+    return false;
+
+  for(size_t i = lastSelected + 1; i < source.chunks.size(); ++i)
+  {
+    SDChunk *chunk = source.chunks[i];
+    if(chunk->metadata.chunkID != (uint32_t)VulkanChunk::vkEndCommandBuffer)
+      continue;
+
+    SDObject *baked = chunk->FindChild("BakedCommandBuffer");
+    if(baked && baked->AsResourceId() == bakedCommandBuffer)
+    {
+      required.insert((uint32_t)i);
+      return true;
+    }
+  }
+
+  return false;
+}
+
+bool GatherCommandBufferRecording(SDFile &source, ResourceId commandBuffer, size_t containedChunk,
+                                  std::set<uint32_t> &required, ResourceId &bakedCommandBuffer)
+{
+  bakedCommandBuffer = ResourceId();
+  for(size_t i = containedChunk; i-- > 0;)
+  {
+    SDChunk *chunk = source.chunks[i];
+    if(chunk->metadata.chunkID != (uint32_t)VulkanChunk::vkBeginCommandBuffer)
+      continue;
+
+    SDObject *original = chunk->FindChild("CommandBuffer");
+    if(original == NULL || original->AsResourceId() != commandBuffer)
+      continue;
+
+    SDObject *baked = chunk->FindChild("BakedCommandBuffer");
+    if(baked == NULL || baked->AsResourceId() == ResourceId())
+      return false;
+
+    bakedCommandBuffer = baked->AsResourceId();
+    required.insert((uint32_t)i);
+    break;
+  }
+
+  if(bakedCommandBuffer == ResourceId())
+    return false;
+
+  for(size_t i = containedChunk + 1; i < source.chunks.size(); ++i)
+  {
+    SDChunk *chunk = source.chunks[i];
+    if(chunk->metadata.chunkID != (uint32_t)VulkanChunk::vkEndCommandBuffer)
+      continue;
+
+    SDObject *baked = chunk->FindChild("BakedCommandBuffer");
+    if(baked && baked->AsResourceId() == bakedCommandBuffer)
+    {
+      required.insert((uint32_t)i);
+      return true;
+    }
+  }
+
+  return false;
+}
+
+bool IsQueueSubmitChunk(uint32_t chunkID)
+{
+  return chunkID == (uint32_t)VulkanChunk::vkQueueSubmit ||
+         chunkID == (uint32_t)VulkanChunk::vkQueueSubmit2;
+}
+
+bool StructuredObjectReferencesResource(const SDObject *object, ResourceId resource)
+{
+  if(object->type.basetype == SDBasic::Resource && object->AsResourceId() == resource)
+    return true;
+
+  for(size_t i = 0; i < object->NumChildren(); ++i)
+    if(StructuredObjectReferencesResource(object->GetChild(i), resource))
+      return true;
+
+  return false;
+}
+
+void DeleteStructuredArrayContents(SDObject *array)
+{
+  if(array == NULL)
+    return;
+
+  StructuredObjectList contents;
+  array->TakeAllChildren(contents);
+  for(SDObject *object : contents)
+    delete object;
+}
+
+// Reduce a queue submission to the one submit entry and one baked command buffer which execute
+// the selected action. Snapshot captures don't need the original semaphore/fence dependencies.
+bool PatchQueueSubmitForCommandBuffer(SDChunk *chunk, ResourceId bakedCommandBuffer)
+{
+  if(!IsQueueSubmitChunk(chunk->metadata.chunkID))
+    return false;
+
+  SDObject *submits = chunk->FindChild("pSubmits");
+  SDObject *submitCount = chunk->FindChild("submitCount");
+  if(submits == NULL || submitCount == NULL)
+    return false;
+
+  StructuredObjectList originalSubmits;
+  submits->TakeAllChildren(originalSubmits);
+  SDObject *selectedSubmit = NULL;
+
+  for(SDObject *submit : originalSubmits)
+  {
+    if(selectedSubmit == NULL && StructuredObjectReferencesResource(submit, bakedCommandBuffer))
+      selectedSubmit = submit;
+    else
+      delete submit;
+  }
+  originalSubmits.clear();
+
+  if(selectedSubmit == NULL)
+    return false;
+
+  submits->AddAndOwnChild(selectedSubmit);
+  submitCount->UInt64() = 1;
+
+  if(chunk->metadata.chunkID == (uint32_t)VulkanChunk::vkQueueSubmit)
+  {
+    SDObject *commandBuffers = selectedSubmit->FindChild("pCommandBuffers");
+    if(commandBuffers == NULL)
+      return false;
+
+    StructuredObjectList originalCommandBuffers;
+    commandBuffers->TakeAllChildren(originalCommandBuffers);
+    SDObject *selectedCommandBuffer = NULL;
+    for(SDObject *command : originalCommandBuffers)
+    {
+      if(selectedCommandBuffer == NULL &&
+         StructuredObjectReferencesResource(command, bakedCommandBuffer))
+        selectedCommandBuffer = command;
+      else
+        delete command;
+    }
+    originalCommandBuffers.clear();
+
+    if(selectedCommandBuffer == NULL)
+      return false;
+
+    commandBuffers->AddAndOwnChild(selectedCommandBuffer);
+    selectedSubmit->FindChild("commandBufferCount")->UInt64() = 1;
+
+    DeleteStructuredArrayContents(selectedSubmit->FindChild("pWaitSemaphores"));
+    DeleteStructuredArrayContents(selectedSubmit->FindChild("pWaitDstStageMask"));
+    DeleteStructuredArrayContents(selectedSubmit->FindChild("pSignalSemaphores"));
+    selectedSubmit->FindChild("waitSemaphoreCount")->UInt64() = 0;
+    selectedSubmit->FindChild("signalSemaphoreCount")->UInt64() = 0;
+  }
+  else
+  {
+    SDObject *commandInfos = selectedSubmit->FindChild("pCommandBufferInfos");
+    if(commandInfos == NULL)
+      return false;
+
+    StructuredObjectList originalCommandInfos;
+    commandInfos->TakeAllChildren(originalCommandInfos);
+    SDObject *selectedCommandInfo = NULL;
+    for(SDObject *command : originalCommandInfos)
+    {
+      SDObject *commandBuffer = command->FindChild("commandBuffer");
+      if(selectedCommandInfo == NULL && commandBuffer &&
+         commandBuffer->AsResourceId() == bakedCommandBuffer)
+        selectedCommandInfo = command;
+      else
+        delete command;
+    }
+    originalCommandInfos.clear();
+
+    if(selectedCommandInfo == NULL)
+      return false;
+
+    commandInfos->AddAndOwnChild(selectedCommandInfo);
+    selectedSubmit->FindChild("commandBufferInfoCount")->UInt64() = 1;
+
+    DeleteStructuredArrayContents(selectedSubmit->FindChild("pWaitSemaphoreInfos"));
+    DeleteStructuredArrayContents(selectedSubmit->FindChild("pSignalSemaphoreInfos"));
+    selectedSubmit->FindChild("waitSemaphoreInfoCount")->UInt64() = 0;
+    selectedSubmit->FindChild("signalSemaphoreInfoCount")->UInt64() = 0;
+  }
+
+  SDObject *fence = chunk->FindChild("fence");
+  if(fence)
+    fence->data.basic.id = ResourceId();
+  chunk->metadata.length = 0;
+  return true;
+}
+
+bool PatchExecuteCommandsForCommandBuffer(SDChunk *chunk, ResourceId bakedCommandBuffer)
+{
+  if(chunk->metadata.chunkID != (uint32_t)VulkanChunk::vkCmdExecuteCommands)
+    return false;
+
+  SDObject *commandBuffers = chunk->FindChild("pCommandBuffers");
+  SDObject *commandBufferCount = chunk->FindChild("commandBufferCount");
+  if(commandBuffers == NULL || commandBufferCount == NULL)
+    return false;
+
+  StructuredObjectList originalCommandBuffers;
+  commandBuffers->TakeAllChildren(originalCommandBuffers);
+  SDObject *selectedCommandBuffer = NULL;
+  for(SDObject *command : originalCommandBuffers)
+  {
+    if(selectedCommandBuffer == NULL &&
+       StructuredObjectReferencesResource(command, bakedCommandBuffer))
+      selectedCommandBuffer = command;
+    else
+      delete command;
+  }
+  originalCommandBuffers.clear();
+
+  if(selectedCommandBuffer == NULL)
+    return false;
+
+  commandBuffers->AddAndOwnChild(selectedCommandBuffer);
+  commandBufferCount->UInt64() = 1;
+  chunk->metadata.length = 0;
+  return true;
+}
+
+void SetStructuredResourceId(SDObject *object, ResourceId id)
+{
+  if(object)
+    object->data.basic.id = id;
+}
+
+bool HasStructuredBufferPayloads(const SDObject *object, const SDFile &file, size_t &missingBuffer)
+{
+  if(object->type.basetype == SDBasic::Buffer)
+  {
+    const size_t buffer = (size_t)object->data.basic.u;
+    if(buffer >= file.buffers.size() || file.buffers[buffer] == NULL)
+    {
+      missingBuffer = buffer;
+      return false;
+    }
+  }
+
+  for(size_t i = 0; i < object->NumChildren(); ++i)
+  {
+    if(!HasStructuredBufferPayloads(object->GetChild(i), file, missingBuffer))
+      return false;
+  }
+
+  return true;
+}
+
+void GatherStructuredResourceIds(const SDObject *object, std::set<ResourceId> &resources)
+{
+  if(object->type.basetype == SDBasic::Resource)
+  {
+    const ResourceId id = object->AsResourceId();
+    if(id != ResourceId())
+      resources.insert(id);
+  }
+
+  for(size_t i = 0; i < object->NumChildren(); ++i)
+    GatherStructuredResourceIds(object->GetChild(i), resources);
+}
+
+SDObject *FindStructuredType(SDObject *object, const rdcinflexiblestr &typeName)
+{
+  if(object->type.name == typeName)
+    return object;
+
+  for(size_t i = 0; i < object->NumChildren(); ++i)
+  {
+    SDObject *found = FindStructuredType(object->GetChild(i), typeName);
+    if(found)
+      return found;
+  }
+
+  return NULL;
+}
+
+void RetainStructuredArrayIndices(SDObject *array, const rdcarray<size_t> &retained)
+{
+  if(array == NULL)
+    return;
+
+  StructuredObjectList original;
+  array->TakeAllChildren(original);
+  for(size_t index : retained)
+  {
+    if(index < original.size() && original[index])
+    {
+      array->AddAndOwnChild(original[index]);
+      original[index] = NULL;
+    }
+  }
+
+  for(SDObject *object : original)
+    delete object;
+}
+
+void MaskCorrelatedViewMasks(SDObject *count, SDObject *masks, uint32_t selectedViewMask)
+{
+  if(count == NULL || masks == NULL)
+    return;
+
+  StructuredObjectList original;
+  masks->TakeAllChildren(original);
+  for(SDObject *mask : original)
+  {
+    const uint32_t retainedMask = mask->AsUInt32() & selectedViewMask;
+    if(retainedMask != 0)
+    {
+      mask->UInt64() = retainedMask;
+      masks->AddAndOwnChild(mask);
+    }
+    else
+    {
+      delete mask;
+    }
+  }
+  original.clear();
+  count->UInt64() = masks->NumChildren();
+}
+
+bool RetainRenderPassSubpass(SDChunk *chunk, uint32_t selectedSubpass)
+{
+  SDObject *createInfo = chunk->FindChild("CreateInfo");
+  if(createInfo == NULL)
+    return false;
+
+  SDObject *subpassCount = createInfo->FindChild("subpassCount");
+  SDObject *subpasses = createInfo->FindChild("pSubpasses");
+  if(subpassCount == NULL || subpasses == NULL || selectedSubpass >= subpasses->NumChildren())
+    return false;
+
+  StructuredObjectList originalSubpasses;
+  subpasses->TakeAllChildren(originalSubpasses);
+  for(size_t i = 0; i < originalSubpasses.size(); ++i)
+  {
+    if(i == selectedSubpass)
+      subpasses->AddAndOwnChild(originalSubpasses[i]);
+    else
+      delete originalSubpasses[i];
+  }
+  originalSubpasses.clear();
+  subpassCount->UInt64() = 1;
+
+  SDObject *dependencyCount = createInfo->FindChild("dependencyCount");
+  SDObject *dependencies = createInfo->FindChild("pDependencies");
+  rdcarray<size_t> retainedDependencyIndices;
+  if(dependencyCount && dependencies)
+  {
+    StructuredObjectList originalDependencies;
+    dependencies->TakeAllChildren(originalDependencies);
+
+    for(size_t dependencyIndex = 0; dependencyIndex < originalDependencies.size(); ++dependencyIndex)
+    {
+      SDObject *dependency = originalDependencies[dependencyIndex];
+      SDObject *srcObject = dependency->FindChild("srcSubpass");
+      SDObject *dstObject = dependency->FindChild("dstSubpass");
+      if(srcObject == NULL || dstObject == NULL)
+      {
+        delete dependency;
+        continue;
+      }
+
+      const uint32_t src = srcObject->AsUInt32();
+      const uint32_t dst = dstObject->AsUInt32();
+      if(src == selectedSubpass || dst == selectedSubpass)
+      {
+        if(src == selectedSubpass)
+          srcObject->UInt64() = 0;
+        else
+          srcObject->UInt64() = VK_SUBPASS_EXTERNAL;
+
+        if(dst == selectedSubpass)
+          dstObject->UInt64() = 0;
+        else
+          dstObject->UInt64() = VK_SUBPASS_EXTERNAL;
+
+        // A dependency between two views cannot be mapped to an external dependency. The stage
+        // and access masks are still useful, but view-local semantics and view offsets no longer
+        // apply once the neighbouring subpass is represented by the imported snapshot.
+        if(src != selectedSubpass || dst != selectedSubpass)
+        {
+          SDObject *dependencyFlags = dependency->FindChild("dependencyFlags");
+          if(dependencyFlags)
+            dependencyFlags->UInt64() =
+                dependencyFlags->AsUInt64() & ~(uint64_t)VK_DEPENDENCY_VIEW_LOCAL_BIT;
+
+          SDObject *viewOffset = dependency->FindChild("viewOffset");
+          if(viewOffset)
+            viewOffset->Int64() = 0;
+        }
+
+        dependencies->AddAndOwnChild(dependency);
+        retainedDependencyIndices.push_back(dependencyIndex);
+      }
+      else
+      {
+        delete dependency;
+      }
+    }
+
+    originalDependencies.clear();
+    dependencyCount->UInt64() = dependencies->NumChildren();
+  }
+
+  // Legacy VkRenderPassCreateInfo carries multiview arrays in a pNext structure. Keep these arrays
+  // in lockstep with the single retained subpass/dependency, otherwise the render pass is invalid
+  // even though the main structure's counts look correct.
+  SDObject *multiview =
+      FindStructuredType(createInfo, "VkRenderPassMultiviewCreateInfo"_lit);
+  uint32_t selectedViewMask = 0;
+  if(multiview)
+  {
+    SDObject *viewMasks = multiview->FindChild("pViewMasks");
+    if(viewMasks && selectedSubpass < viewMasks->NumChildren())
+      selectedViewMask = viewMasks->GetChild(selectedSubpass)->AsUInt32();
+
+    rdcarray<size_t> retainedSubpass = {selectedSubpass};
+    RetainStructuredArrayIndices(viewMasks, retainedSubpass);
+    SDObject *multiviewSubpassCount = multiview->FindChild("subpassCount");
+    if(multiviewSubpassCount)
+      multiviewSubpassCount->UInt64() = viewMasks ? viewMasks->NumChildren() : 0;
+
+    SDObject *viewOffsets = multiview->FindChild("pViewOffsets");
+    RetainStructuredArrayIndices(viewOffsets, retainedDependencyIndices);
+    if(viewOffsets && dependencies)
+    {
+      const size_t count = RDCMIN(viewOffsets->NumChildren(), dependencies->NumChildren());
+      for(size_t i = 0; i < count; ++i)
+      {
+        SDObject *src = dependencies->GetChild(i)->FindChild("srcSubpass");
+        SDObject *dst = dependencies->GetChild(i)->FindChild("dstSubpass");
+        if((src && src->AsUInt32() == VK_SUBPASS_EXTERNAL) ||
+           (dst && dst->AsUInt32() == VK_SUBPASS_EXTERNAL))
+          viewOffsets->GetChild(i)->Int64() = 0;
+      }
+    }
+    SDObject *multiviewDependencyCount = multiview->FindChild("dependencyCount");
+    if(multiviewDependencyCount)
+      multiviewDependencyCount->UInt64() = viewOffsets ? viewOffsets->NumChildren() : 0;
+
+    MaskCorrelatedViewMasks(multiview->FindChild("correlationMaskCount"),
+                            multiview->FindChild("pCorrelationMasks"), selectedViewMask);
+  }
+
+  // VkRenderPassCreateInfo2 stores multiview directly in the selected subpass and correlated view
+  // masks in the top-level structure.
+  SDObject *retainedSubpass = subpasses->NumChildren() ? subpasses->GetChild(0) : NULL;
+  if(retainedSubpass)
+  {
+    SDObject *viewMask = retainedSubpass->FindChild("viewMask");
+    if(viewMask)
+      selectedViewMask = viewMask->AsUInt32();
+  }
+  MaskCorrelatedViewMasks(createInfo->FindChild("correlatedViewMaskCount"),
+                          createInfo->FindChild("pCorrelatedViewMasks"), selectedViewMask);
+
+  SDObject *inputAspects =
+      FindStructuredType(createInfo, "VkRenderPassInputAttachmentAspectCreateInfo"_lit);
+  if(inputAspects)
+  {
+    SDObject *references = inputAspects->FindChild("pAspectReferences");
+    if(references)
+    {
+      StructuredObjectList originalReferences;
+      references->TakeAllChildren(originalReferences);
+      for(SDObject *reference : originalReferences)
+      {
+        SDObject *subpass = reference->FindChild("subpass");
+        if(subpass && subpass->AsUInt32() == selectedSubpass)
+        {
+          subpass->UInt64() = 0;
+          references->AddAndOwnChild(reference);
+        }
+        else
+        {
+          delete reference;
+        }
+      }
+      originalReferences.clear();
+
+      SDObject *aspectReferenceCount = inputAspects->FindChild("aspectReferenceCount");
+      if(aspectReferenceCount)
+        aspectReferenceCount->UInt64() = references->NumChildren();
+    }
+  }
+
+  return true;
+}
+
+void PatchAttachmentLoadOps(SDObject *object, bool patchInitialLayouts)
+{
+  if((object->name == "loadOp" || object->name == "stencilLoadOp") && object->IsEnum())
+    object->UInt64() = (uint64_t)VK_ATTACHMENT_LOAD_OP_LOAD;
+
+  if(patchInitialLayouts &&
+     (object->name == "initialLayout" || object->name == "stencilInitialLayout") &&
+     object->IsEnum() && object->AsUInt64() == (uint64_t)VK_IMAGE_LAYOUT_UNDEFINED)
+    object->UInt64() = (uint64_t)VK_IMAGE_LAYOUT_GENERAL;
+
+  for(size_t i = 0; i < object->NumChildren(); ++i)
+    PatchAttachmentLoadOps(object->GetChild(i), patchInitialLayouts);
+}
+
+void SetSnapshotImageLayout(ImageState &state, ImageSubresourceRange range, VkImageLayout layout)
+{
+  if(layout == VK_IMAGE_LAYOUT_UNDEFINED)
+    layout = VK_IMAGE_LAYOUT_GENERAL;
+
+  range.Sanitise(state.GetImageInfo());
+  state.subresourceStates.Split(range);
+
+  for(auto it = state.subresourceStates.RangeBegin(range); it != state.subresourceStates.end(); ++it)
+  {
+    ImageSubresourceState sub = it->state();
+    sub.oldLayout = sub.newLayout = layout;
+    it->SetState(sub);
+  }
+}
+
+bool DiscardPreActionSynchronisationChunk(uint32_t chunkID)
+{
+  switch((VulkanChunk)chunkID)
+  {
+    case VulkanChunk::vkCmdPipelineBarrier:
+    case VulkanChunk::vkCmdPipelineBarrier2:
+    case VulkanChunk::vkCmdSetEvent:
+    case VulkanChunk::vkCmdResetEvent:
+    case VulkanChunk::vkCmdWaitEvents:
+    case VulkanChunk::vkCmdSetEvent2:
+    case VulkanChunk::vkCmdResetEvent2:
+    case VulkanChunk::vkCmdWaitEvents2:
+    case VulkanChunk::CoherentMapWrite: return true;
+    default: break;
+  }
+
+  return false;
+}
+
+bool IsCommandBufferBoundaryChunk(uint32_t chunkID)
+{
+  return chunkID == (uint32_t)VulkanChunk::vkBeginCommandBuffer ||
+         chunkID == (uint32_t)VulkanChunk::vkEndCommandBuffer;
+}
+}    // namespace
 
 VulkanReplay::VulkanReplay(WrappedVulkan *d)
 {
@@ -215,6 +946,1540 @@ void VulkanReplay::ReplayLog(uint32_t endEventID, ReplayLogType replayType)
 SDFile *VulkanReplay::GetStructuredFile()
 {
   return m_pDriver->GetStructuredFile();
+}
+
+RDResult VulkanReplay::CreateSingleActionCapture(uint32_t eventId, const rdcstr &path)
+{
+  if(path.empty())
+    return RDResult(ResultCode::InvalidParameter, "The output path must not be empty");
+
+  const ActionDescription *action = m_pDriver->GetAction(eventId);
+  const ActionFlags firstWriterActions = ActionFlags::Drawcall | ActionFlags::MeshDispatch |
+                                         ActionFlags::Dispatch | ActionFlags::Copy |
+                                         ActionFlags::Resolve | ActionFlags::Clear;
+  if(action == NULL || !(action->flags & firstWriterActions) ||
+     action->flags & (ActionFlags::MultiAction | ActionFlags::Indirect))
+  {
+    return RDResult(ResultCode::APIUnsupported,
+                    "The physical writer supports direct Draw/MeshDispatch/Dispatch/Copy/Resolve/"
+                    "Clear actions only");
+  }
+
+  SingleActionSnapshot snapshot;
+  RDResult result = BuildSingleActionSnapshot(eventId, snapshot);
+  if(result != ResultCode::Succeeded)
+    return result;
+
+  return WriteSingleActionCapture(snapshot, path);
+}
+
+RDResult VulkanReplay::BuildSingleActionSnapshot(uint32_t eventId, SingleActionSnapshot &snapshot)
+{
+  const ActionDescription *action = m_pDriver->GetAction(eventId);
+  if(action == NULL)
+    return RDResult(ResultCode::InvalidParameter,
+                    StringFormat::Fmt("Event %u does not identify a Vulkan action", eventId));
+
+  const ActionFlags exportable = ActionFlags::Drawcall | ActionFlags::Dispatch |
+                                 ActionFlags::MeshDispatch | ActionFlags::Copy |
+                                 ActionFlags::Resolve | ActionFlags::Clear;
+
+  if(!(action->flags & exportable) || action->flags & ActionFlags::MultiAction)
+  {
+    return RDResult(ResultCode::InvalidParameter,
+                    StringFormat::Fmt("Event %u is not a single exportable Vulkan action", eventId));
+  }
+
+  // Reconstruct the state immediately before the action. Resource readback below is deliberately
+  // performed from this point so resources written by the selected action aren't captured after
+  // their contents have changed.
+  m_pDriver->ReplayLog(0, eventId, eReplay_WithoutDraw);
+
+  snapshot.eventId = eventId;
+  snapshot.renderState = m_pDriver->m_RenderState;
+  snapshot.actionEvents = action->events;
+
+  bool hasActionChunk = false;
+  for(const APIEvent &apiEvent : snapshot.actionEvents)
+  {
+    if(apiEvent.eventId == eventId && apiEvent.chunkIndex != APIEvent::NoChunk)
+    {
+      hasActionChunk = true;
+      break;
+    }
+  }
+
+  if(!hasActionChunk)
+    return RDResult(ResultCode::DataNotAvailable,
+                    StringFormat::Fmt("Action %u has no serialised API chunk", eventId));
+
+  // Static reflection identifies ordinary descriptors, while shader feedback identifies the
+  // elements actually accessed through dynamically indexed descriptor arrays. Feedback executes
+  // the action, so replay back to immediately before it before taking any resource snapshots.
+  if(action->flags & (ActionFlags::Drawcall | ActionFlags::MeshDispatch | ActionFlags::Dispatch))
+  {
+    FetchShaderFeedback(eventId);
+    m_pDriver->ReplayLog(0, eventId, eReplay_WithoutDraw);
+    snapshot.renderState = m_pDriver->m_RenderState;
+  }
+
+  const rdcarray<DescriptorAccess> descriptorAccess = GetDescriptorAccess(eventId);
+  bool dynamicDescriptorFeedback = false;
+  auto feedback = m_BindlessFeedback.find(eventId);
+  if(feedback != m_BindlessFeedback.end())
+    dynamicDescriptorFeedback = feedback->second.valid;
+
+  std::map<ResourceId, std::set<uint32_t>> usedDescriptorSlots;
+  const bool drawDescriptors =
+      bool(action->flags & (ActionFlags::Drawcall | ActionFlags::MeshDispatch));
+  for(const DescriptorAccess &access : descriptorAccess)
+  {
+    if(access.staticallyUnused || access.descriptorStore == ResourceId())
+      continue;
+    if(drawDescriptors && access.stage == ShaderStage::Compute)
+      continue;
+    if(!drawDescriptors && action->flags & ActionFlags::Dispatch &&
+       access.stage != ShaderStage::Compute)
+      continue;
+
+    if(access.descriptorStore == m_pDriver->GetPushConstantCommandBuffer())
+    {
+      snapshot.usesPushConstants = true;
+      continue;
+    }
+
+    auto descriptorState = m_pDriver->m_DescriptorSetState.find(access.descriptorStore);
+    if(descriptorState == m_pDriver->m_DescriptorSetState.end())
+      continue;
+
+    auto layout = m_pDriver->m_CreationInfo.m_DescSetLayout.find(descriptorState->second.layout);
+    if(layout == m_pDriver->m_CreationInfo.m_DescSetLayout.end() ||
+       access.byteOffset < layout->second.inlineByteSize)
+      continue;
+
+    const uint32_t slot = access.byteOffset - layout->second.inlineByteSize;
+    usedDescriptorSlots[access.descriptorStore].insert(slot);
+  }
+
+  rdcarray<ResourceId> descriptorSetIds;
+  auto addDescriptorSets = [&descriptorSetIds](const VulkanStatePipeline &pipe) {
+    for(const VulkanStatePipeline::DescriptorAndOffsets &binding : pipe.descSets)
+    {
+      if(binding.descSet != ResourceId() && descriptorSetIds.indexOf(binding.descSet) < 0)
+        descriptorSetIds.push_back(binding.descSet);
+    }
+  };
+
+  if(action->flags & (ActionFlags::Drawcall | ActionFlags::MeshDispatch))
+  {
+    addDescriptorSets(snapshot.renderState.graphics);
+  }
+  else if(action->flags & ActionFlags::Dispatch)
+  {
+    // Dispatch covers compute and ray-tracing dispatches. Resource usage below will still limit
+    // buffer/image snapshots to resources actually used by this event.
+    addDescriptorSets(snapshot.renderState.compute);
+    addDescriptorSets(snapshot.renderState.rt);
+  }
+
+  for(ResourceId descriptorSet : descriptorSetIds)
+  {
+    auto descriptorIt = m_pDriver->m_DescriptorSetState.find(descriptorSet);
+    if(descriptorIt == m_pDriver->m_DescriptorSetState.end())
+      return RDResult(ResultCode::DataNotAvailable,
+                      StringFormat::Fmt("Descriptor set %s has no replay state",
+                                        ToStr(descriptorSet).c_str()));
+
+    ActionSnapshotDescriptors descriptors;
+    descriptors.id = descriptorSet;
+
+    DescriptorSetSlot *slots = NULL;
+    uint32_t slotCount = 0;
+    byte *inlineData = NULL;
+    size_t inlineSize = 0;
+    descriptorIt->second.data.copy(slots, slotCount, inlineData, inlineSize);
+
+    descriptors.slots.assign(slots, slotCount);
+    descriptors.inlineData.assign(inlineData, inlineSize);
+
+    delete[] slots;
+    FreeAlignedBuffer(inlineData);
+
+    std::set<uint32_t> &usedSlots = usedDescriptorSlots[descriptorSet];
+
+    // If dynamic feedback couldn't run, retain whole array bindings. Static reflection omits
+    // arrays because it cannot know their runtime index, while still giving exact slots for
+    // ordinary bindings.
+    if(!dynamicDescriptorFeedback)
+    {
+      auto layout =
+          m_pDriver->m_CreationInfo.m_DescSetLayout.find(descriptorIt->second.layout);
+      if(layout != m_pDriver->m_CreationInfo.m_DescSetLayout.end())
+      {
+        for(const DescSetLayout::Binding &binding : layout->second.bindings)
+        {
+          uint32_t count = binding.descriptorCount;
+          if(binding.variableSize)
+            count = descriptorIt->second.data.variableDescriptorCount;
+
+          if(count <= 1 || binding.layoutDescType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
+            continue;
+
+          for(uint32_t element = 0; element < count; ++element)
+            if(binding.elemOffset + element < descriptors.slots.size())
+              usedSlots.insert(binding.elemOffset + element);
+        }
+      }
+    }
+
+    for(uint32_t slot = 0; slot < descriptors.slots.size(); ++slot)
+    {
+      if(usedSlots.find(slot) == usedSlots.end())
+      {
+        descriptors.slots[slot].resource = ResourceId();
+        descriptors.slots[slot].sampler = ResourceId();
+      }
+    }
+
+    snapshot.descriptorSets.push_back(std::move(descriptors));
+  }
+
+  std::set<ResourceId> descriptorResources;
+  for(const ActionSnapshotDescriptors &descriptors : snapshot.descriptorSets)
+  {
+    for(const DescriptorSetSlot &slot : descriptors.slots)
+    {
+      if(slot.resource != ResourceId())
+      {
+        descriptorResources.insert(slot.resource);
+        auto imageView = m_pDriver->m_CreationInfo.m_ImageView.find(slot.resource);
+        if(imageView != m_pDriver->m_CreationInfo.m_ImageView.end())
+          descriptorResources.insert(imageView->second.image);
+        auto bufferView = m_pDriver->m_CreationInfo.m_BufferView.find(slot.resource);
+        if(bufferView != m_pDriver->m_CreationInfo.m_BufferView.end())
+          descriptorResources.insert(bufferView->second.buffer);
+      }
+      if(slot.sampler != ResourceId())
+        descriptorResources.insert(slot.sampler);
+    }
+  }
+
+  rdcarray<ResourceId> resourceIds;
+
+  // Resource usage is generated after descriptor resolution, so it includes shader-visible
+  // buffers/images as well as fixed-function inputs, attachments and indirect arguments.
+  for(const auto &resourceUse : m_pDriver->m_ResourceUses)
+  {
+    for(const EventUsage &use : resourceUse.second)
+    {
+      if(use.eventId == eventId)
+      {
+        const bool shaderResource =
+            (use.usage >= ResourceUsage::VS_Constants &&
+             use.usage <= ResourceUsage::All_Constants) ||
+            (use.usage >= ResourceUsage::VS_Resource &&
+             use.usage <= ResourceUsage::All_Resource) ||
+            (use.usage >= ResourceUsage::VS_RWResource &&
+             use.usage <= ResourceUsage::All_RWResource);
+        if(shaderResource && descriptorResources.find(resourceUse.first) == descriptorResources.end())
+          continue;
+
+        resourceIds.push_back(resourceUse.first);
+        break;
+      }
+    }
+  }
+
+  // Be conservative for framebuffer attachments. They should already be in m_ResourceUses, but
+  // retaining them explicitly avoids an incomplete snapshot if usage generation was unavailable
+  // for an extension path.
+  for(ResourceId viewId : snapshot.renderState.GetFramebufferAttachments())
+  {
+    if(viewId == ResourceId())
+      continue;
+
+    auto viewIt = m_pDriver->m_CreationInfo.m_ImageView.find(viewId);
+    if(viewIt == m_pDriver->m_CreationInfo.m_ImageView.end())
+    {
+      return RDResult(ResultCode::DataNotAvailable,
+                      StringFormat::Fmt("Framebuffer attachment view %s is unavailable at event %u",
+                                        ToStr(viewId).c_str(), eventId));
+    }
+
+    const ResourceId imageId = viewIt->second.image;
+    if(imageId != ResourceId() && resourceIds.indexOf(imageId) < 0)
+      resourceIds.push_back(imageId);
+  }
+
+  static const uint64_t MaxSnapshotBytes = 512ULL * 1024ULL * 1024ULL;
+  uint64_t estimatedBytes = 0;
+
+  for(ResourceId id : resourceIds)
+  {
+    auto bufferIt = m_pDriver->m_CreationInfo.m_Buffer.find(id);
+    auto imageIt = m_pDriver->m_CreationInfo.m_Image.find(id);
+
+    if(m_pDriver->m_CreationInfo.m_AccelerationStructure.find(id) !=
+       m_pDriver->m_CreationInfo.m_AccelerationStructure.end())
+    {
+      return RDResult(ResultCode::APIUnsupported,
+                      StringFormat::Fmt("Action %u uses acceleration structure %s", eventId,
+                                        ToStr(id).c_str()));
+    }
+
+    if(bufferIt == m_pDriver->m_CreationInfo.m_Buffer.end() &&
+       imageIt == m_pDriver->m_CreationInfo.m_Image.end())
+      continue;
+
+    ActionSnapshotResource resource;
+    resource.id = id;
+
+    VkResourceRecord *record = m_pDriver->GetResourceManager()->GetResourceRecord(id);
+    if(record && record->resInfo && record->resInfo->IsSparse())
+      return RDResult(ResultCode::APIUnsupported,
+                      StringFormat::Fmt("Action %u uses sparse resource %s", eventId,
+                                        ToStr(id).c_str()));
+
+    for(const EventUsage &use : m_pDriver->m_ResourceUses[id])
+    {
+      if(use.eventId == eventId && resource.usages.indexOf(use.usage) < 0)
+        resource.usages.push_back(use.usage);
+    }
+
+    if(bufferIt != m_pDriver->m_CreationInfo.m_Buffer.end())
+    {
+      if(bufferIt->second.external)
+        return RDResult(ResultCode::APIUnsupported,
+                        StringFormat::Fmt("Action %u uses external buffer %s", eventId,
+                                          ToStr(id).c_str()));
+
+      resource.isBuffer = true;
+      if(bufferIt->second.size > MaxSnapshotBytes - estimatedBytes)
+        estimatedBytes = MaxSnapshotBytes + 1;
+      else
+        estimatedBytes += bufferIt->second.size;
+    }
+    else
+    {
+      if(imageIt->second.external)
+        return RDResult(ResultCode::APIUnsupported,
+                        StringFormat::Fmt("Action %u uses external image %s", eventId,
+                                          ToStr(id).c_str()));
+
+      if(GetYUVPlaneCount(imageIt->second.format) > 1)
+        return RDResult(ResultCode::APIUnsupported,
+                        StringFormat::Fmt("Action %u uses planar image %s", eventId,
+                                          ToStr(id).c_str()));
+
+      const uint64_t imageBytes = GetTexture(id).byteSize;
+      if(imageBytes > MaxSnapshotBytes - estimatedBytes)
+        estimatedBytes = MaxSnapshotBytes + 1;
+      else
+        estimatedBytes += imageBytes;
+
+      LockedConstImageStateRef imageState = m_pDriver->FindConstImageState(id);
+      if(!imageState || !imageState->isMemoryBound)
+        return RDResult(ResultCode::DataNotAvailable,
+                        StringFormat::Fmt("Image %s has no bound memory at event %u",
+                                          ToStr(id).c_str(), eventId));
+
+      resource.imageState = *imageState;
+    }
+
+    if(estimatedBytes > MaxSnapshotBytes)
+    {
+      return RDResult(
+          ResultCode::OutOfMemory,
+          StringFormat::Fmt("Action %u needs at least %llu MiB of resource snapshots; the "
+                            "experimental exporter is limited to %llu MiB",
+                            eventId, estimatedBytes / (1024ULL * 1024ULL),
+                            MaxSnapshotBytes / (1024ULL * 1024ULL)));
+    }
+
+    snapshot.resources.push_back(resource);
+  }
+
+  for(ActionSnapshotResource &resource : snapshot.resources)
+  {
+    if(resource.isBuffer)
+    {
+      const VulkanCreationInfo::Buffer &buffer =
+          m_pDriver->m_CreationInfo.m_Buffer[resource.id];
+      const uint64_t expectedSize = buffer.size;
+      bytebuf bufferData;
+      GetBufferData(resource.id, 0, 0, bufferData);
+
+      if(expectedSize > 0 && bufferData.size() != expectedSize)
+      {
+        return RDResult(ResultCode::DataNotAvailable,
+                        StringFormat::Fmt("Could not snapshot all of buffer %s (%llu of %llu bytes)",
+                                          ToStr(resource.id).c_str(),
+                                          (uint64_t)bufferData.size(), expectedSize));
+      }
+
+      if(buffer.boundMemory == ResourceId())
+        return RDResult(ResultCode::DataNotAvailable,
+                        StringFormat::Fmt("Buffer %s has no tracked memory binding",
+                                          ToStr(resource.id).c_str()));
+
+      auto memoryIt = m_pDriver->m_CreationInfo.m_Memory.find(buffer.boundMemory);
+      if(memoryIt == m_pDriver->m_CreationInfo.m_Memory.end())
+        return RDResult(ResultCode::DataNotAvailable,
+                        StringFormat::Fmt("Buffer %s refers to unknown memory %s",
+                                          ToStr(resource.id).c_str(),
+                                          ToStr(buffer.boundMemory).c_str()));
+
+      const uint64_t memorySize = memoryIt->second.wholeMemBufSize;
+      if(buffer.memoryOffset > memorySize || bufferData.size() > memorySize - buffer.memoryOffset)
+        return RDResult(ResultCode::DataNotAvailable,
+                        StringFormat::Fmt("Buffer %s range [%llu, %llu) exceeds memory %s size %llu",
+                                          ToStr(resource.id).c_str(), buffer.memoryOffset,
+                                          buffer.memoryOffset + bufferData.size(),
+                                          ToStr(buffer.boundMemory).c_str(), memorySize));
+
+      ActionSnapshotMemory *memory = NULL;
+      for(ActionSnapshotMemory &candidate : snapshot.memories)
+      {
+        if(candidate.id == buffer.boundMemory)
+        {
+          memory = &candidate;
+          break;
+        }
+      }
+
+      if(memory == NULL)
+      {
+        if(memorySize > MaxSnapshotBytes - snapshot.totalBytes)
+          return RDResult(ResultCode::OutOfMemory,
+                          "Backing memory snapshots exceeded the experimental 512 MiB limit");
+
+        ActionSnapshotMemory newMemory;
+        newMemory.id = buffer.boundMemory;
+        newMemory.initialContents.resize((size_t)memorySize);
+        if(memorySize > 0)
+          memset(newMemory.initialContents.data(), 0, (size_t)memorySize);
+        snapshot.memories.push_back(std::move(newMemory));
+        memory = &snapshot.memories.back();
+        snapshot.totalBytes += memorySize;
+      }
+
+      if(!bufferData.empty())
+        memcpy(memory->initialContents.data() + buffer.memoryOffset, bufferData.data(),
+               bufferData.size());
+      continue;
+    }
+
+    const VulkanCreationInfo::Image &image = m_pDriver->m_CreationInfo.m_Image[resource.id];
+    GetTextureDataParams params;
+
+    for(uint32_t mip = 0; mip < image.mipLevels; ++mip)
+    {
+      for(uint32_t slice = 0; slice < image.arrayLayers; ++slice)
+      {
+        for(uint32_t sample = 0; sample < RDCMAX(1U, (uint32_t)image.samples); ++sample)
+        {
+          ActionSnapshotSubresource sub;
+          sub.subresource = Subresource(mip, slice, sample);
+          GetTextureData(resource.id, sub.subresource, params, sub.data);
+
+          if(sub.data.empty())
+          {
+            return RDResult(ResultCode::DataNotAvailable,
+                            StringFormat::Fmt("Could not snapshot image %s subresource %u/%u/%u",
+                                              ToStr(resource.id).c_str(), mip, slice, sample));
+          }
+
+          snapshot.totalBytes += sub.data.size();
+          if(snapshot.totalBytes > MaxSnapshotBytes)
+          {
+            return RDResult(ResultCode::OutOfMemory,
+                            "Resource snapshot exceeded the experimental 512 MiB limit");
+          }
+
+          resource.subresources.push_back(std::move(sub));
+        }
+      }
+    }
+
+    uint64_t unpackedSize = 0;
+    for(const ActionSnapshotSubresource &sub : resource.subresources)
+      unpackedSize += sub.data.size();
+
+    RDResult packResult = PackImageInitialContents(resource);
+    if(packResult != ResultCode::Succeeded)
+      return packResult;
+
+    snapshot.totalBytes -= unpackedSize;
+    snapshot.totalBytes += resource.initialContents.size();
+    if(snapshot.totalBytes > MaxSnapshotBytes)
+      return RDResult(ResultCode::OutOfMemory,
+                      "Packed initial contents exceeded the experimental 512 MiB limit");
+
+    resource.subresources.clear();
+  }
+
+  return ResultCode::Succeeded;
+}
+
+RDResult VulkanReplay::PackImageInitialContents(ActionSnapshotResource &resource)
+{
+  const auto imageIt = m_pDriver->m_CreationInfo.m_Image.find(resource.id);
+  if(imageIt == m_pDriver->m_CreationInfo.m_Image.end())
+    return RDResult(ResultCode::InvalidParameter, "Cannot pack an unknown Vulkan image");
+
+  const VulkanCreationInfo::Image &image = imageIt->second;
+
+  // Native Vulkan initial contents place each plane in a separately aligned region. The generic
+  // GetTextureData path returns planar data in a different packed representation, so keep this
+  // explicit until plane-by-plane readback is added.
+  if(GetYUVPlaneCount(image.format) > 1)
+    return RDResult(ResultCode::APIUnsupported,
+                    StringFormat::Fmt("Planar image %s is not supported by action export yet",
+                                      ToStr(resource.id).c_str()));
+
+  size_t alignment = 4;
+  if(IsBlockFormat(image.format))
+    alignment = (size_t)GetByteSize(1, 1, 1, image.format, 0);
+
+  const uint32_t sampleCount = RDCMAX(1U, (uint32_t)image.samples);
+
+  // This order matches Prepare_InitialState: array layer first (with MSAA samples expanded as
+  // adjacent layers), then mip level. Each GetTextureData blob already contains depth followed by
+  // aligned stencil data when the image has both aspects.
+  for(uint32_t slice = 0; slice < image.arrayLayers; ++slice)
+  {
+    for(uint32_t sample = 0; sample < sampleCount; ++sample)
+    {
+      for(uint32_t mip = 0; mip < image.mipLevels; ++mip)
+      {
+        const ActionSnapshotSubresource *found = NULL;
+        for(const ActionSnapshotSubresource &sub : resource.subresources)
+        {
+          if(sub.subresource.mip == mip && sub.subresource.slice == slice &&
+             sub.subresource.sample == sample)
+          {
+            found = &sub;
+            break;
+          }
+        }
+
+        if(found == NULL)
+          return RDResult(ResultCode::DataNotAvailable,
+                          StringFormat::Fmt("Image %s is missing subresource %u/%u/%u",
+                                            ToStr(resource.id).c_str(), mip, slice, sample));
+
+        size_t contentsSize = (size_t)GetByteSize(image.extent.width, image.extent.height,
+                                                  image.extent.depth, image.format, mip);
+
+        if(sampleCount == 1)
+        {
+          const VkFormat depthFormat = GetDepthOnlyFormat(image.format);
+          if(depthFormat != image.format)
+          {
+            contentsSize = (size_t)GetByteSize(image.extent.width, image.extent.height,
+                                               image.extent.depth, depthFormat, mip);
+            contentsSize = AlignUp(contentsSize, alignment);
+            contentsSize += (size_t)GetByteSize(image.extent.width, image.extent.height,
+                                                image.extent.depth, VK_FORMAT_S8_UINT, mip);
+          }
+        }
+
+        if(found->data.size() < contentsSize)
+          return RDResult(ResultCode::DataNotAvailable,
+                          StringFormat::Fmt("Image %s subresource %u/%u/%u has %llu of %llu bytes",
+                                            ToStr(resource.id).c_str(), mip, slice, sample,
+                                            (uint64_t)found->data.size(), (uint64_t)contentsSize));
+
+        resource.initialContents.resize(AlignUp(resource.initialContents.size(), alignment));
+        resource.initialContents.append(found->data.data(), contentsSize);
+      }
+    }
+  }
+
+  return ResultCode::Succeeded;
+}
+
+RDResult VulkanReplay::WriteSingleActionCapture(const SingleActionSnapshot &snapshot,
+                                                const rdcstr &path)
+{
+  const ActionDescription *selectedAction = m_pDriver->GetAction(snapshot.eventId);
+  if(selectedAction == NULL)
+    return RDResult(ResultCode::DataNotAvailable, "The selected action is no longer available");
+
+  const ActionFlags firstWriterActions = ActionFlags::Drawcall | ActionFlags::MeshDispatch |
+                                         ActionFlags::Dispatch | ActionFlags::Copy |
+                                         ActionFlags::Resolve | ActionFlags::Clear;
+  if(!(selectedAction->flags & firstWriterActions) || selectedAction->flags & ActionFlags::Indirect)
+  {
+    return RDResult(ResultCode::APIUnsupported,
+                    "The physical writer supports direct Draw/MeshDispatch/Dispatch/Copy/Resolve/"
+                    "Clear actions only");
+  }
+
+  const bool drawAction(
+      selectedAction->flags & (ActionFlags::Drawcall | ActionFlags::MeshDispatch));
+  std::set<ResourceId> targetPipelines;
+  if(drawAction && snapshot.renderState.graphics.pipeline != ResourceId())
+    targetPipelines.insert(snapshot.renderState.graphics.pipeline);
+  else if(selectedAction->flags & ActionFlags::Dispatch)
+  {
+    // Dispatch covers both compute dispatches and ray tracing dispatches.
+    if(snapshot.renderState.compute.pipeline != ResourceId())
+      targetPipelines.insert(snapshot.renderState.compute.pipeline);
+    if(snapshot.renderState.rt.pipeline != ResourceId())
+      targetPipelines.insert(snapshot.renderState.rt.pipeline);
+  }
+  std::set<ResourceId> targetDescriptorSets;
+  for(const ActionSnapshotDescriptors &descriptors : snapshot.descriptorSets)
+    if(descriptors.id != ResourceId())
+      targetDescriptorSets.insert(descriptors.id);
+  const bool classicRenderPass = drawAction && snapshot.renderState.GetRenderPass() != ResourceId();
+  const ResourceId syntheticRenderPass =
+      classicRenderPass ? ResourceIDGen::GetNewUniqueID() : ResourceId();
+  const ResourceId syntheticFramebuffer =
+      classicRenderPass ? ResourceIDGen::GetNewUniqueID() : ResourceId();
+
+  if(drawAction && !snapshot.renderState.ActiveRenderPass())
+    return RDResult(ResultCode::APIDataCorrupted, "The selected draw has no active render pass");
+
+  if(drawAction && !classicRenderPass &&
+     (snapshot.renderState.dynamicRendering.flags &
+      (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)))
+    return RDResult(ResultCode::APIUnsupported,
+                    "Suspended or resumed dynamic rendering is not supported yet");
+
+  if(!drawAction && snapshot.renderState.ActiveRenderPass())
+  {
+    return RDResult(
+        ResultCode::APIUnsupported,
+        "Non-draw action export currently requires an action outside a render pass");
+  }
+
+  SDFile *source = m_pDriver->GetStructuredFile();
+  if(source == NULL || source->chunks.empty())
+    return RDResult(ResultCode::DataNotAvailable, "The source capture has no structured chunks");
+
+  size_t initialListIndex = ~size_t(0);
+  size_t captureBeginIndex = ~size_t(0);
+
+  for(size_t i = 0; i < source->chunks.size(); ++i)
+  {
+    const SystemChunk system = (SystemChunk)source->chunks[i]->metadata.chunkID;
+    if(system == SystemChunk::InitialContentsList)
+      initialListIndex = i;
+    else if(system == SystemChunk::CaptureBegin)
+      captureBeginIndex = i;
+  }
+
+  if(initialListIndex == ~size_t(0) || captureBeginIndex == ~size_t(0) ||
+     initialListIndex >= captureBeginIndex)
+  {
+    return RDResult(ResultCode::APIDataCorrupted,
+                    "Could not locate InitialContentsList and CaptureBegin in the source RDC");
+  }
+
+  std::set<uint32_t> discardedActionChunks;
+  GatherDiscardedActionChunks(m_FrameRecord.actionList, snapshot.eventId, discardedActionChunks);
+
+  std::set<uint32_t> requiredPassChunks;
+  if(drawAction && !GatherRequiredPassBoundaryChunks(selectedAction, *source, requiredPassChunks))
+    return RDResult(ResultCode::APIDataCorrupted,
+                    "Could not locate the selected draw's render-pass boundaries");
+
+  std::set<uint32_t> selectedChunks;
+  for(const APIEvent &event : snapshot.actionEvents)
+  {
+    if(event.eventId == snapshot.eventId && event.chunkIndex != APIEvent::NoChunk)
+      selectedChunks.insert(event.chunkIndex);
+  }
+
+  if(selectedChunks.empty())
+    return RDResult(ResultCode::DataNotAvailable, "The selected action has no physical chunk");
+
+  const uint32_t lastSelectedChunk = *selectedChunks.rbegin();
+
+  for(uint32_t chunkIndex : selectedChunks)
+  {
+    if(chunkIndex <= captureBeginIndex || chunkIndex >= source->chunks.size())
+      return RDResult(ResultCode::APIDataCorrupted,
+                      "The selected action chunk is outside the frame command stream");
+  }
+
+  if(HasSharedActionChunk(m_FrameRecord.actionList, snapshot.eventId, selectedChunks))
+    return RDResult(ResultCode::APIUnsupported,
+                    "The selected command chunk is executed by more than one action instance");
+
+  std::set<uint32_t> requiredCommandBufferChunks;
+  ResourceId targetCommandBuffer;
+  ResourceId targetBakedCommandBuffer;
+  if(!GatherRequiredCommandBufferChunks(*source, selectedChunks, requiredCommandBufferChunks,
+                                        targetCommandBuffer, targetBakedCommandBuffer))
+  {
+    return RDResult(ResultCode::APIDataCorrupted,
+                    "Could not locate the selected action's matching command-buffer begin/end");
+  }
+
+  std::set<ResourceId> retainedCommandBuffers;
+  retainedCommandBuffers.insert(targetCommandBuffer);
+  std::map<ResourceId, size_t> commandBufferLastChunks;
+  commandBufferLastChunks[targetCommandBuffer] = lastSelectedChunk;
+  std::map<size_t, ResourceId> requiredExecuteChunks;
+
+  ResourceId tracedCommandBuffer = targetCommandBuffer;
+  ResourceId submittedBakedCommandBuffer = targetBakedCommandBuffer;
+  ResourceId submittedCommandBufferReference;
+  size_t targetQueueSubmitChunk = ~size_t(0);
+  for(uint32_t depth = 0; depth < 32 && targetQueueSubmitChunk == ~size_t(0); ++depth)
+  {
+    for(size_t i = captureBeginIndex + 1; i < source->chunks.size(); ++i)
+    {
+      if(!IsQueueSubmitChunk(source->chunks[i]->metadata.chunkID))
+        continue;
+
+      ResourceId submitReference = submittedBakedCommandBuffer;
+      SDChunk *candidate = source->chunks[i]->Duplicate();
+      bool containsTarget = PatchQueueSubmitForCommandBuffer(candidate, submitReference);
+      delete candidate;
+      if(!containsTarget && tracedCommandBuffer != submittedBakedCommandBuffer)
+      {
+        submitReference = tracedCommandBuffer;
+        candidate = source->chunks[i]->Duplicate();
+        containsTarget = PatchQueueSubmitForCommandBuffer(candidate, submitReference);
+        delete candidate;
+      }
+      if(containsTarget)
+      {
+        targetQueueSubmitChunk = i;
+        submittedCommandBufferReference = submitReference;
+        break;
+      }
+    }
+
+    if(targetQueueSubmitChunk != ~size_t(0))
+      break;
+
+    bool foundParent = false;
+    for(size_t i = captureBeginIndex + 1; i < source->chunks.size(); ++i)
+    {
+      SDChunk *chunk = source->chunks[i];
+      if(chunk->metadata.chunkID != (uint32_t)VulkanChunk::vkCmdExecuteCommands)
+        continue;
+
+      ResourceId executeReference = submittedBakedCommandBuffer;
+      SDChunk *candidate = chunk->Duplicate();
+      bool executesTarget = PatchExecuteCommandsForCommandBuffer(candidate, executeReference);
+      delete candidate;
+      if(!executesTarget && tracedCommandBuffer != submittedBakedCommandBuffer)
+      {
+        executeReference = tracedCommandBuffer;
+        candidate = chunk->Duplicate();
+        executesTarget = PatchExecuteCommandsForCommandBuffer(candidate, executeReference);
+        delete candidate;
+      }
+      if(!executesTarget)
+        continue;
+
+      SDObject *parent = chunk->FindChild("commandBuffer");
+      if(parent == NULL || parent->AsResourceId() == ResourceId() ||
+         retainedCommandBuffers.find(parent->AsResourceId()) != retainedCommandBuffers.end())
+        continue;
+
+      ResourceId parentBakedCommandBuffer;
+      if(!GatherCommandBufferRecording(*source, parent->AsResourceId(), i,
+                                       requiredCommandBufferChunks, parentBakedCommandBuffer))
+      {
+        return RDResult(ResultCode::APIDataCorrupted,
+                        "Could not locate a parent command-buffer recording for the selected action");
+      }
+
+      requiredExecuteChunks[i] = executeReference;
+      requiredCommandBufferChunks.insert((uint32_t)i);
+      retainedCommandBuffers.insert(parent->AsResourceId());
+      commandBufferLastChunks[parent->AsResourceId()] = i;
+      tracedCommandBuffer = parent->AsResourceId();
+      submittedBakedCommandBuffer = parentBakedCommandBuffer;
+      foundParent = true;
+      break;
+    }
+
+    if(!foundParent)
+      break;
+  }
+
+  if(targetQueueSubmitChunk == ~size_t(0))
+  {
+    return RDResult(ResultCode::APIDataCorrupted,
+                    "Could not trace the selected action's command buffer to a queue submit");
+  }
+
+  for(uint32_t chunkIndex : selectedChunks)
+    discardedActionChunks.erase(chunkIndex);
+  for(uint32_t chunkIndex : requiredPassChunks)
+    discardedActionChunks.erase(chunkIndex);
+  for(uint32_t chunkIndex : requiredCommandBufferChunks)
+    discardedActionChunks.erase(chunkIndex);
+
+  rdcarray<ResourceId> initialIds;
+  for(const ActionSnapshotMemory &memory : snapshot.memories)
+    initialIds.push_back(memory.id);
+  for(const ActionSnapshotDescriptors &descriptors : snapshot.descriptorSets)
+  {
+    if(initialIds.indexOf(descriptors.id) < 0)
+      initialIds.push_back(descriptors.id);
+  }
+
+  rdcarray<rdcpair<ResourceId, ImageState>> imageStates;
+  for(const ActionSnapshotResource &resource : snapshot.resources)
+  {
+    if(!resource.isBuffer)
+    {
+      if(initialIds.indexOf(resource.id) < 0)
+        initialIds.push_back(resource.id);
+      imageStates.push_back({resource.id, resource.imageState});
+    }
+  }
+
+  if(classicRenderPass)
+  {
+    const ResourceId renderPassId = snapshot.renderState.GetRenderPass();
+    const ResourceId framebufferId = snapshot.renderState.GetFramebuffer();
+    auto renderPassIt = m_pDriver->m_CreationInfo.m_RenderPass.find(renderPassId);
+    auto framebufferIt = m_pDriver->m_CreationInfo.m_Framebuffer.find(framebufferId);
+
+    if(renderPassIt == m_pDriver->m_CreationInfo.m_RenderPass.end() ||
+       framebufferIt == m_pDriver->m_CreationInfo.m_Framebuffer.end())
+      return RDResult(ResultCode::DataNotAvailable,
+                      "The selected draw's render pass or framebuffer is unavailable");
+
+    if(snapshot.renderState.subpass >= renderPassIt->second.subpasses.size())
+      return RDResult(ResultCode::APIDataCorrupted,
+                      "The selected draw has an invalid render-pass subpass index");
+
+    if(framebufferIt->second.imageless)
+      return RDResult(ResultCode::APIUnsupported,
+                      "Imageless framebuffer draw export is not supported yet");
+
+    if(renderPassIt->second.attachments.size() != framebufferIt->second.attachments.size())
+      return RDResult(ResultCode::APIDataCorrupted,
+                      "Render-pass and framebuffer attachment counts do not match");
+
+    const size_t attachmentCount = renderPassIt->second.attachments.size();
+    for(size_t i = 0; i < attachmentCount; ++i)
+    {
+      const ResourceId viewId = framebufferIt->second.attachments[i].createdView;
+      auto viewIt = m_pDriver->m_CreationInfo.m_ImageView.find(viewId);
+      if(viewIt == m_pDriver->m_CreationInfo.m_ImageView.end())
+        return RDResult(ResultCode::DataNotAvailable,
+                        "A framebuffer attachment view is unavailable");
+
+      ImageState *state = NULL;
+      for(rdcpair<ResourceId, ImageState> &imageState : imageStates)
+      {
+        if(imageState.first == viewIt->second.image)
+        {
+          state = &imageState.second;
+          break;
+        }
+      }
+
+      if(state == NULL)
+        return RDResult(ResultCode::DataNotAvailable,
+                        "A framebuffer attachment was not included in the action snapshot");
+
+      const VulkanCreationInfo::RenderPass::Attachment &attachment =
+          renderPassIt->second.attachments[i];
+      ImageSubresourceRange range(viewIt->second.range);
+
+      if(range.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT)
+      {
+        ImageSubresourceRange depthRange = range;
+        depthRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        SetSnapshotImageLayout(*state, depthRange, attachment.initialLayout);
+      }
+      if(range.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT)
+      {
+        ImageSubresourceRange stencilRange = range;
+        stencilRange.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+        SetSnapshotImageLayout(*state, stencilRange, attachment.stencilInitialLayout);
+      }
+      if(range.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT)
+        SetSnapshotImageLayout(*state, range, attachment.initialLayout);
+    }
+  }
+
+  // Build a resource dependency closure for the retained command stream and generated snapshots.
+  // ResourceDescription parents cover API ownership/derivation, while scanning each retained
+  // initialisation chunk catches additional handles embedded in creation and update structures.
+  std::set<ResourceId> retainedResources;
+  for(ResourceId id : initialIds)
+    if(id != ResourceId())
+      retainedResources.insert(id);
+  for(const ActionSnapshotResource &resource : snapshot.resources)
+    retainedResources.insert(resource.id);
+  for(const ActionSnapshotDescriptors &descriptors : snapshot.descriptorSets)
+  {
+    retainedResources.insert(descriptors.id);
+    for(const DescriptorSetSlot &slot : descriptors.slots)
+    {
+      if(slot.resource != ResourceId())
+        retainedResources.insert(slot.resource);
+      if(slot.sampler != ResourceId())
+        retainedResources.insert(slot.sampler);
+    }
+  }
+
+  retainedResources.insert(targetPipelines.begin(), targetPipelines.end());
+  if(snapshot.renderState.GetRenderPass() != ResourceId())
+    retainedResources.insert(snapshot.renderState.GetRenderPass());
+  if(snapshot.renderState.GetFramebuffer() != ResourceId())
+    retainedResources.insert(snapshot.renderState.GetFramebuffer());
+  for(ResourceId view : snapshot.renderState.GetFramebufferAttachments())
+    if(view != ResourceId())
+      retainedResources.insert(view);
+
+  // Select only state writes which contribute to the state visible by the target action. Vulkan
+  // state commands otherwise accumulate from vkBeginCommandBuffer and retain every overwritten
+  // vertex/index buffer, push-constant upload, and shader-object bind.
+  std::set<uint32_t> requiredStateChunks;
+  std::set<uint32_t> requiredVertexBindings;
+  if(drawAction)
+  {
+    if(!snapshot.renderState.vertexAttributes.empty())
+    {
+      for(const VkVertexInputAttributeDescription2EXT &attribute :
+          snapshot.renderState.vertexAttributes)
+        requiredVertexBindings.insert(attribute.binding);
+    }
+    else if(snapshot.renderState.graphics.pipeline != ResourceId())
+    {
+      auto pipeline =
+          m_pDriver->m_CreationInfo.m_Pipeline.find(snapshot.renderState.graphics.pipeline);
+      if(pipeline != m_pDriver->m_CreationInfo.m_Pipeline.end())
+        for(const VulkanCreationInfo::Pipeline::Attribute &attribute : pipeline->second.vertexAttrs)
+          requiredVertexBindings.insert(attribute.binding);
+    }
+  }
+
+  std::set<uint32_t> unresolvedVertexBindings = requiredVertexBindings;
+  bool unresolvedIndexBuffer = drawAction && bool(selectedAction->flags & ActionFlags::Indexed);
+
+  std::set<uint32_t> unresolvedShaderStages;
+  if(drawAction && snapshot.renderState.graphics.shaderObject)
+  {
+    for(uint32_t stage = 0; stage < NumShaderStages; ++stage)
+      if(stage != (uint32_t)ShaderStage::Compute &&
+         snapshot.renderState.shaderObjects[stage] != ResourceId())
+        unresolvedShaderStages.insert(stage);
+  }
+  else if(selectedAction->flags & ActionFlags::Dispatch &&
+          snapshot.renderState.compute.shaderObject &&
+          snapshot.renderState.shaderObjects[(uint32_t)ShaderStage::Compute] != ResourceId())
+  {
+    unresolvedShaderStages.insert((uint32_t)ShaderStage::Compute);
+  }
+
+  VkShaderStageFlags unresolvedPushBytes[ARRAY_COUNT(snapshot.renderState.pushconsts)] = {};
+  auto pushLayout = m_pDriver->m_CreationInfo.m_PipelineLayout.end();
+  if(snapshot.usesPushConstants)
+    pushLayout = m_pDriver->m_CreationInfo.m_PipelineLayout.find(snapshot.renderState.pushLayout);
+  if(snapshot.usesPushConstants &&
+     pushLayout != m_pDriver->m_CreationInfo.m_PipelineLayout.end())
+  {
+    for(const VkPushConstantRange &range : pushLayout->second.pushRanges)
+      for(uint32_t byte = range.offset;
+          byte < RDCMIN((uint32_t)ARRAY_COUNT(unresolvedPushBytes), range.offset + range.size);
+          ++byte)
+        unresolvedPushBytes[byte] |= range.stageFlags;
+  }
+
+  auto isOptimisedStateChunk = [](uint32_t chunkID) {
+    return chunkID == (uint32_t)VulkanChunk::vkCmdBindVertexBuffers ||
+           chunkID == (uint32_t)VulkanChunk::vkCmdBindVertexBuffers2 ||
+           chunkID == (uint32_t)VulkanChunk::vkCmdBindIndexBuffer ||
+           chunkID == (uint32_t)VulkanChunk::vkCmdBindIndexBuffer2 ||
+           chunkID == (uint32_t)VulkanChunk::vkCmdPushConstants ||
+           chunkID == (uint32_t)VulkanChunk::vkCmdPushConstants2 ||
+           chunkID == (uint32_t)VulkanChunk::vkCmdBindShadersEXT;
+  };
+
+  for(size_t i = (size_t)lastSelectedChunk + 1; i-- > captureBeginIndex + 1;)
+  {
+    const SDChunk *chunk = source->chunks[i];
+    if(!isOptimisedStateChunk(chunk->metadata.chunkID))
+      continue;
+
+    const SDObject *commandBuffer = chunk->FindChild("commandBuffer");
+    if(commandBuffer == NULL || commandBuffer->AsResourceId() != targetCommandBuffer)
+      continue;
+
+    if(chunk->metadata.chunkID == (uint32_t)VulkanChunk::vkCmdBindVertexBuffers ||
+       chunk->metadata.chunkID == (uint32_t)VulkanChunk::vkCmdBindVertexBuffers2)
+    {
+      const SDObject *first = chunk->FindChild("firstBinding");
+      const SDObject *buffers = chunk->FindChild("pBuffers");
+      if(first == NULL || buffers == NULL)
+        continue;
+
+      bool contributes = false;
+      const uint32_t firstBinding = first->AsUInt32();
+      for(uint32_t element = 0; element < buffers->NumChildren(); ++element)
+      {
+        const uint32_t binding = firstBinding + element;
+        if(unresolvedVertexBindings.find(binding) == unresolvedVertexBindings.end() ||
+           binding >= snapshot.renderState.vbuffers.size())
+          continue;
+
+        if(buffers->GetChild(element)->AsResourceId() ==
+           snapshot.renderState.vbuffers[binding].buf)
+        {
+          unresolvedVertexBindings.erase(binding);
+          contributes = true;
+        }
+      }
+      if(contributes)
+        requiredStateChunks.insert((uint32_t)i);
+    }
+    else if(unresolvedIndexBuffer &&
+            (chunk->metadata.chunkID == (uint32_t)VulkanChunk::vkCmdBindIndexBuffer ||
+             chunk->metadata.chunkID == (uint32_t)VulkanChunk::vkCmdBindIndexBuffer2))
+    {
+      const SDObject *buffer = chunk->FindChild("buffer");
+      if(buffer && buffer->AsResourceId() == snapshot.renderState.ibuffer.buf)
+      {
+        requiredStateChunks.insert((uint32_t)i);
+        unresolvedIndexBuffer = false;
+      }
+    }
+    else if(chunk->metadata.chunkID == (uint32_t)VulkanChunk::vkCmdBindShadersEXT)
+    {
+      const SDObject *stages = chunk->FindChild("pStages");
+      const SDObject *shaders = chunk->FindChild("pShaders");
+      if(stages == NULL || shaders == NULL)
+        continue;
+
+      bool contributes = false;
+      const size_t count = RDCMIN(stages->NumChildren(), shaders->NumChildren());
+      for(size_t element = 0; element < count; ++element)
+      {
+        const int stage = StageIndex((VkShaderStageFlagBits)stages->GetChild(element)->AsUInt32());
+        if(stage < 0 || unresolvedShaderStages.find((uint32_t)stage) == unresolvedShaderStages.end())
+          continue;
+
+        if(shaders->GetChild(element)->AsResourceId() == snapshot.renderState.shaderObjects[stage])
+        {
+          unresolvedShaderStages.erase((uint32_t)stage);
+          contributes = true;
+        }
+      }
+      if(contributes)
+        requiredStateChunks.insert((uint32_t)i);
+    }
+    else
+    {
+      const SDObject *info = chunk->FindChild("PushConstantsInfo");
+      const SDObject *stages = info ? info->FindChild("stageFlags") : chunk->FindChild("stageFlags");
+      const SDObject *offset = info ? info->FindChild("offset") : chunk->FindChild("start");
+      const SDObject *size = info ? info->FindChild("size") : chunk->FindChild("length");
+      if(stages == NULL || offset == NULL || size == NULL)
+        continue;
+
+      const VkShaderStageFlags stageFlags = (VkShaderStageFlags)stages->AsUInt64();
+      const uint32_t start = offset->AsUInt32();
+      const uint32_t end = RDCMIN((uint32_t)ARRAY_COUNT(unresolvedPushBytes),
+                                  start + size->AsUInt32());
+      bool contributes = false;
+      for(uint32_t byte = start; byte < end; ++byte)
+      {
+        const VkShaderStageFlags written = unresolvedPushBytes[byte] & stageFlags;
+        if(written)
+        {
+          unresolvedPushBytes[byte] &= ~written;
+          contributes = true;
+        }
+      }
+      if(contributes)
+        requiredStateChunks.insert((uint32_t)i);
+    }
+  }
+
+  auto retainedFrameChunk = [&](size_t chunkIndex) {
+    const SDChunk *chunk = source->chunks[chunkIndex];
+    if(selectedChunks.find((uint32_t)chunkIndex) != selectedChunks.end() ||
+       requiredPassChunks.find((uint32_t)chunkIndex) != requiredPassChunks.end() ||
+       requiredCommandBufferChunks.find((uint32_t)chunkIndex) !=
+           requiredCommandBufferChunks.end())
+      return true;
+
+    if(IsQueueSubmitChunk(chunk->metadata.chunkID))
+      return chunkIndex == targetQueueSubmitChunk;
+
+    const SDObject *commandBuffer = chunk->FindChild("commandBuffer");
+    if(commandBuffer == NULL ||
+       retainedCommandBuffers.find(commandBuffer->AsResourceId()) == retainedCommandBuffers.end())
+      return false;
+
+    // State recorded after the selected action cannot affect it. Pass/end-command-buffer chunks
+    // are admitted above through their explicit required sets.
+    auto lastChunk = commandBufferLastChunks.find(commandBuffer->AsResourceId());
+    if(lastChunk == commandBufferLastChunks.end() || chunkIndex > lastChunk->second)
+      return false;
+
+    const bool discardedAction =
+        discardedActionChunks.find((uint32_t)chunkIndex) != discardedActionChunks.end();
+    if(discardedAction || DiscardPreActionSynchronisationChunk(chunk->metadata.chunkID))
+      return false;
+
+    if(isOptimisedStateChunk(chunk->metadata.chunkID))
+      return requiredStateChunks.find((uint32_t)chunkIndex) != requiredStateChunks.end();
+
+    if(chunk->metadata.chunkID == (uint32_t)VulkanChunk::vkCmdBindPipeline)
+    {
+      const SDObject *pipeline = chunk->FindChild("pipeline");
+      if(pipeline && targetPipelines.find(pipeline->AsResourceId()) == targetPipelines.end())
+        return false;
+    }
+
+    if(chunk->metadata.chunkID == (uint32_t)VulkanChunk::vkCmdBindDescriptorSets)
+    {
+      const SDObject *descriptorSets = chunk->FindChild("pDescriptorSets");
+      bool contributesCurrentSet = false;
+      if(descriptorSets)
+      {
+        for(ResourceId descriptorSet : targetDescriptorSets)
+        {
+          if(StructuredObjectReferencesResource(descriptorSets, descriptorSet))
+          {
+            contributesCurrentSet = true;
+            break;
+          }
+        }
+      }
+
+      if(descriptorSets && !contributesCurrentSet)
+        return false;
+    }
+
+    return true;
+  };
+
+  for(size_t i = captureBeginIndex + 1; i < source->chunks.size(); ++i)
+  {
+    if(!retainedFrameChunk(i))
+      continue;
+
+    if(i == targetQueueSubmitChunk)
+    {
+      SDChunk *patchedSubmit = source->chunks[i]->Duplicate();
+      if(PatchQueueSubmitForCommandBuffer(patchedSubmit, submittedCommandBufferReference))
+        GatherStructuredResourceIds(patchedSubmit, retainedResources);
+      delete patchedSubmit;
+    }
+    else if(requiredExecuteChunks.find(i) != requiredExecuteChunks.end())
+    {
+      SDChunk *patchedExecute = source->chunks[i]->Duplicate();
+      if(PatchExecuteCommandsForCommandBuffer(patchedExecute, requiredExecuteChunks[i]))
+        GatherStructuredResourceIds(patchedExecute, retainedResources);
+      delete patchedExecute;
+    }
+    else
+    {
+      GatherStructuredResourceIds(source->chunks[i], retainedResources);
+    }
+  }
+
+  std::set<uint32_t> allResourceInitialisationChunks;
+  for(const ResourceDescription &description : m_Resources)
+    for(uint32_t chunkIndex : description.initialisationChunks)
+      allResourceInitialisationChunks.insert(chunkIndex);
+
+  std::set<uint32_t> retainedResourceInitialisationChunks;
+  rdcarray<ResourceId> pendingResources;
+  for(ResourceId id : retainedResources)
+    pendingResources.push_back(id);
+
+  for(size_t pendingIndex = 0; pendingIndex < pendingResources.size(); ++pendingIndex)
+  {
+    const ResourceId id = pendingResources[pendingIndex];
+    auto resourceIndex = m_ResourceIdx.find(id);
+    if(resourceIndex == m_ResourceIdx.end())
+      continue;
+
+    const ResourceDescription &description = m_Resources[resourceIndex->second];
+    for(ResourceId parent : description.parentResources)
+    {
+      if(parent != ResourceId() && retainedResources.insert(parent).second)
+        pendingResources.push_back(parent);
+    }
+
+    for(uint32_t chunkIndex : description.initialisationChunks)
+    {
+      if(chunkIndex >= source->chunks.size())
+        continue;
+
+      retainedResourceInitialisationChunks.insert(chunkIndex);
+
+      std::set<ResourceId> chunkResources;
+      GatherStructuredResourceIds(source->chunks[chunkIndex], chunkResources);
+      for(ResourceId dependency : chunkResources)
+      {
+        if(dependency != ResourceId() && retainedResources.insert(dependency).second)
+          pendingResources.push_back(dependency);
+      }
+    }
+  }
+
+  const rdcstr tempPath = path + ".action_crop.tmp";
+  FileIO::CreateParentDirectory(tempPath);
+  FileIO::Delete(tempPath);
+
+  RDCFile *output = new RDCFile;
+  output->SetData(RDCDriver::Vulkan, ToStr(RDCDriver::Vulkan), OSUtility::GetMachineIdent(), NULL, 0,
+                  1.0);
+  output->Create(tempPath);
+  if(output->Error() != ResultCode::Succeeded)
+  {
+    RDResult createError = output->Error();
+    delete output;
+    FileIO::Delete(tempPath);
+    return createError;
+  }
+
+  SectionProperties props;
+  props.flags = SectionFlags::LZ4Compressed;
+  props.version = source->version;
+  props.type = SectionType::FrameCapture;
+  props.name = ToStr(props.type);
+
+  StreamWriter *captureWriter = output->WriteSection(props);
+  if(captureWriter == NULL)
+  {
+    delete output;
+    FileIO::Delete(tempPath);
+    return RDResult(ResultCode::FileIOFailed, "Could not create the FrameCapture section");
+  }
+
+  RDResult result = ResultCode::Succeeded;
+  bool createdSyntheticRenderPass = !classicRenderPass;
+  bool createdSyntheticFramebuffer = !classicRenderPass;
+  bool patchedGraphicsPipeline =
+      !classicRenderPass || snapshot.renderState.graphics.shaderObject ||
+      snapshot.renderState.graphics.pipeline == ResourceId();
+  bool patchedClassicRenderPassBegin = !classicRenderPass;
+  bool patchedDynamicRendering = !drawAction || classicRenderPass;
+
+  {
+    WriteSerialiser ser(captureWriter, Ownership::Nothing);
+    ser.SetVersion(source->version);
+    ser.SetUserData(m_pDriver->GetResourceManager());
+
+    auto writeSourceSegment = [&](size_t begin, size_t end, bool filterFrame) {
+      BorrowedStructuredFile segment;
+      segment.version = source->version;
+      for(bytebuf *buffer : source->buffers)
+        segment.buffers.push_back(buffer);
+
+      for(size_t i = begin; i < end; ++i)
+      {
+        const SDChunk *chunk = source->chunks[i];
+        const SystemChunk system = (SystemChunk)chunk->metadata.chunkID;
+
+        if(system == SystemChunk::InitialContents ||
+           system == SystemChunk::InitialContentsList || system == SystemChunk::CaptureBegin)
+          continue;
+
+        const bool resourceInitialisation =
+            retainedResourceInitialisationChunks.find((uint32_t)i) !=
+            retainedResourceInitialisationChunks.end();
+
+        if(filterFrame && !resourceInitialisation && !retainedFrameChunk(i))
+          continue;
+
+        if(allResourceInitialisationChunks.find((uint32_t)i) !=
+               allResourceInitialisationChunks.end() &&
+           retainedResourceInitialisationChunks.find((uint32_t)i) ==
+               retainedResourceInitialisationChunks.end())
+          continue;
+
+        size_t missingBuffer = 0;
+        if(!HasStructuredBufferPayloads(chunk, *source, missingBuffer))
+        {
+          result = RDResult(
+              ResultCode::DataNotAvailable,
+              StringFormat::Fmt("Structured buffer %llu required by chunk %llu is unavailable; "
+                                "reload the Vulkan capture before exporting the action",
+                                (uint64_t)missingBuffer, (uint64_t)i));
+          return false;
+        }
+
+        SDChunk *duplicate = chunk->Duplicate();
+
+        if(filterFrame && i == targetQueueSubmitChunk)
+        {
+          if(!PatchQueueSubmitForCommandBuffer(duplicate, submittedCommandBufferReference))
+          {
+            delete duplicate;
+            result = RDResult(ResultCode::APIDataCorrupted,
+                              "Could not patch the selected command buffer's queue submit");
+            return false;
+          }
+
+          segment.chunks.push_back(duplicate);
+          continue;
+        }
+
+        auto execute = requiredExecuteChunks.find(i);
+        if(filterFrame && execute != requiredExecuteChunks.end())
+        {
+          if(!PatchExecuteCommandsForCommandBuffer(duplicate, execute->second))
+          {
+            delete duplicate;
+            result = RDResult(ResultCode::APIDataCorrupted,
+                              "Could not patch a parent command buffer's execute command");
+            return false;
+          }
+
+          segment.chunks.push_back(duplicate);
+          continue;
+        }
+
+        if(classicRenderPass &&
+           chunk->metadata.chunkID == (uint32_t)VulkanChunk::vkBeginCommandBuffer)
+        {
+          SDObject *commandBuffer = duplicate->FindChild("CommandBuffer");
+          SDObject *beginInfo = duplicate->FindChild("BeginInfo");
+          SDObject *inheritance = beginInfo ? beginInfo->FindChild("pInheritanceInfo") : NULL;
+          if(commandBuffer && commandBuffer->AsResourceId() == targetCommandBuffer && inheritance)
+          {
+            SetStructuredResourceId(inheritance->FindChild("renderPass"), syntheticRenderPass);
+            SetStructuredResourceId(inheritance->FindChild("framebuffer"), syntheticFramebuffer);
+            SDObject *subpass = inheritance->FindChild("subpass");
+            if(subpass)
+              subpass->UInt64() = 0;
+            duplicate->metadata.length = 0;
+          }
+        }
+
+        if(classicRenderPass &&
+           (chunk->metadata.chunkID == (uint32_t)VulkanChunk::vkCreateRenderPass ||
+            chunk->metadata.chunkID == (uint32_t)VulkanChunk::vkCreateRenderPass2))
+        {
+          SDObject *renderPass = duplicate->FindChild("RenderPass");
+          if(renderPass && renderPass->AsResourceId() == snapshot.renderState.GetRenderPass())
+          {
+            delete duplicate;
+
+            SDChunk *synthetic = chunk->Duplicate();
+            synthetic->metadata.length = 0;
+            SetStructuredResourceId(synthetic->FindChild("RenderPass"), syntheticRenderPass);
+            if(RetainRenderPassSubpass(synthetic, snapshot.renderState.subpass))
+            {
+              PatchAttachmentLoadOps(synthetic, true);
+              segment.chunks.push_back(synthetic);
+              createdSyntheticRenderPass = true;
+            }
+            else
+            {
+              delete synthetic;
+            }
+            continue;
+          }
+        }
+
+        if(classicRenderPass &&
+           chunk->metadata.chunkID == (uint32_t)VulkanChunk::vkCreateFramebuffer)
+        {
+          SDObject *framebuffer = duplicate->FindChild("Framebuffer");
+          if(framebuffer && framebuffer->AsResourceId() == snapshot.renderState.GetFramebuffer())
+          {
+            delete duplicate;
+
+            SDChunk *synthetic = chunk->Duplicate();
+            synthetic->metadata.length = 0;
+            SetStructuredResourceId(synthetic->FindChild("Framebuffer"), syntheticFramebuffer);
+            SDObject *createInfo = synthetic->FindChild("CreateInfo");
+            if(createInfo)
+              SetStructuredResourceId(createInfo->FindChild("renderPass"), syntheticRenderPass);
+            segment.chunks.push_back(synthetic);
+            createdSyntheticFramebuffer = true;
+            continue;
+          }
+        }
+
+        if(classicRenderPass &&
+           chunk->metadata.chunkID == (uint32_t)VulkanChunk::vkCreateGraphicsPipelines)
+        {
+          SDObject *pipeline = duplicate->FindChild("Pipeline");
+          if(pipeline && pipeline->AsResourceId() == snapshot.renderState.graphics.pipeline)
+          {
+            SDObject *createInfo = duplicate->FindChild("CreateInfo");
+            if(createInfo)
+            {
+              SetStructuredResourceId(createInfo->FindChild("renderPass"), syntheticRenderPass);
+              SDObject *subpass = createInfo->FindChild("subpass");
+              if(subpass)
+                subpass->UInt64() = 0;
+              duplicate->metadata.length = 0;
+              patchedGraphicsPipeline = true;
+            }
+          }
+        }
+
+        if(classicRenderPass &&
+           (chunk->metadata.chunkID == (uint32_t)VulkanChunk::vkCmdBeginRenderPass ||
+            chunk->metadata.chunkID == (uint32_t)VulkanChunk::vkCmdBeginRenderPass2) &&
+           requiredPassChunks.find((uint32_t)i) != requiredPassChunks.end())
+        {
+          SDObject *beginInfo = duplicate->FindChild("RenderPassBegin");
+          if(beginInfo)
+          {
+            SetStructuredResourceId(beginInfo->FindChild("renderPass"), syntheticRenderPass);
+            SetStructuredResourceId(beginInfo->FindChild("framebuffer"), syntheticFramebuffer);
+            duplicate->metadata.length = 0;
+            patchedClassicRenderPassBegin = true;
+          }
+        }
+
+        if(drawAction && !classicRenderPass &&
+           chunk->metadata.chunkID == (uint32_t)VulkanChunk::vkCmdBeginRendering &&
+           requiredPassChunks.find((uint32_t)i) != requiredPassChunks.end())
+        {
+          PatchAttachmentLoadOps(duplicate, false);
+          duplicate->metadata.length = 0;
+          patchedDynamicRendering = true;
+        }
+
+        segment.chunks.push_back(duplicate);
+      }
+
+      ser.WriteStructuredFile(segment, NULL);
+      return !ser.IsErrored();
+    };
+
+    if(!writeSourceSegment(0, initialListIndex, false) && result == ResultCode::Succeeded)
+      result = ser.GetError();
+
+    if(result == ResultCode::Succeeded)
+    {
+      for(const ActionSnapshotMemory &memory : snapshot.memories)
+      {
+        SCOPED_SERIALISE_CHUNK(SystemChunk::InitialContents,
+                               memory.initialContents.size() + 128);
+        if(!m_pDriver->Serialise_InitialStateFromBytes(ser, memory.id, eResDeviceMemory,
+                                                       memory.initialContents))
+          result = ser.GetError();
+      }
+    }
+
+    if(result == ResultCode::Succeeded)
+    {
+      for(const ActionSnapshotDescriptors &descriptors : snapshot.descriptorSets)
+      {
+        SCOPED_SERIALISE_CHUNK(SystemChunk::InitialContents,
+                               descriptors.slots.byteSize() + descriptors.inlineData.size() + 128);
+        if(!m_pDriver->Serialise_DescriptorInitialState(
+               ser, descriptors.id, descriptors.slots, descriptors.inlineData))
+          result = ser.GetError();
+      }
+    }
+
+    if(result == ResultCode::Succeeded)
+    {
+      for(const ActionSnapshotResource &resource : snapshot.resources)
+      {
+        if(resource.isBuffer)
+          continue;
+
+        SCOPED_SERIALISE_CHUNK(SystemChunk::InitialContents,
+                               resource.initialContents.size() + 128);
+        if(!m_pDriver->Serialise_InitialStateFromBytes(ser, resource.id, eResImage,
+                                                       resource.initialContents))
+          result = ser.GetError();
+      }
+    }
+
+    if(result == ResultCode::Succeeded)
+    {
+      SCOPED_SERIALISE_CHUNK(SystemChunk::InitialContentsList,
+                             initialIds.byteSize() + initialIds.size() * 8 + 32);
+      if(!m_pDriver->Serialise_InitialContentsListFromIds(ser, initialIds))
+        result = ser.GetError();
+    }
+
+    if(result == ResultCode::Succeeded &&
+       !writeSourceSegment(initialListIndex + 1, captureBeginIndex, false))
+      result = ser.GetError();
+
+    if(result == ResultCode::Succeeded)
+    {
+      // CaptureBegin contains variable-sized ImageState data, so its exact size isn't known in
+      // advance. The compressed section writer cannot seek to fix up a zero-length chunk header;
+      // build this chunk in memory first and append its complete bytes to the section.
+      WriteSerialiser captureBeginSer(
+          new StreamWriter(StreamWriter::DefaultScratchSize), Ownership::Stream);
+      captureBeginSer.SetVersion(source->version);
+      captureBeginSer.SetUserData(m_pDriver->GetResourceManager());
+
+      {
+        ScopedChunk captureBeginScope(captureBeginSer, SystemChunk::CaptureBegin);
+        if(!m_pDriver->Serialise_BeginCaptureFrameFromSnapshot(captureBeginSer, imageStates))
+          result = captureBeginSer.GetError();
+      }
+
+      if(result == ResultCode::Succeeded)
+      {
+        captureWriter->Write(captureBeginSer.GetWriter()->GetData(),
+                             captureBeginSer.GetWriter()->GetOffset());
+        if(captureWriter->IsErrored())
+          result = captureWriter->GetError();
+      }
+    }
+
+    if(result == ResultCode::Succeeded &&
+       !writeSourceSegment(captureBeginIndex + 1, source->chunks.size(), true) &&
+       result == ResultCode::Succeeded)
+      result = ser.GetError();
+
+    if(result == ResultCode::Succeeded &&
+       (!createdSyntheticRenderPass || !createdSyntheticFramebuffer ||
+        !patchedGraphicsPipeline || !patchedClassicRenderPassBegin || !patchedDynamicRendering))
+      result = RDResult(ResultCode::DataNotAvailable,
+                        "Could not construct the selected draw's single-subpass render pass");
+  }
+
+  captureWriter->Finish();
+  if(result == ResultCode::Succeeded)
+    result = captureWriter->GetError();
+  delete captureWriter;
+
+  delete output;
+
+  bool movedOutput = false;
+  if(result == ResultCode::Succeeded)
+  {
+    movedOutput = FileIO::Move(tempPath, path, true);
+    if(!movedOutput)
+      result = RDResult(ResultCode::FileIOFailed,
+                        StringFormat::Fmt("Could not move cropped capture to %s", path.c_str()));
+  }
+
+  if(result != ResultCode::Succeeded)
+    FileIO::Delete(tempPath);
+
+  if(result == ResultCode::Succeeded)
+  {
+    RDCFile verification;
+    verification.Open(path);
+    if(verification.Error() != ResultCode::Succeeded)
+      result = verification.Error();
+    else if(verification.SectionIndex(SectionType::FrameCapture) < 0)
+      result = RDResult(ResultCode::APIDataCorrupted,
+                        "The cropped RDC has no FrameCapture section");
+  }
+
+  if(result != ResultCode::Succeeded && movedOutput)
+    FileIO::Delete(path);
+
+  return result;
 }
 
 rdcarray<uint32_t> VulkanReplay::GetPassEvents(uint32_t eventId)

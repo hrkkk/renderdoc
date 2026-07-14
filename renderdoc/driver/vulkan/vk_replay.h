@@ -372,6 +372,7 @@ public:
   RDResult ReadLogInitialisation(RDCFile *rdc, bool storeStructuredBuffers);
   void ReplayLog(uint32_t endEventID, ReplayLogType replayType);
   SDFile *GetStructuredFile();
+  RDResult CreateSingleActionCapture(uint32_t eventId, const rdcstr &path);
 
   rdcarray<uint32_t> GetPassEvents(uint32_t eventId);
 
@@ -505,6 +506,51 @@ public:
   bool Depth3DSupported() { return m_TexRender.DummyImages[3][2] != VK_NULL_HANDLE; }
   bool DepthCubeSupported() { return m_TexRender.DepthCubesSupported; }
 private:
+  struct ActionSnapshotSubresource
+  {
+    Subresource subresource;
+    bytebuf data;
+  };
+
+  struct ActionSnapshotResource
+  {
+    ResourceId id;
+    rdcarray<ResourceUsage> usages;
+    rdcarray<ActionSnapshotSubresource> subresources;
+    bytebuf initialContents;
+    ImageState imageState;
+    bool isBuffer = false;
+  };
+
+  struct ActionSnapshotMemory
+  {
+    ResourceId id;
+    bytebuf initialContents;
+  };
+
+  struct ActionSnapshotDescriptors
+  {
+    ResourceId id;
+    rdcarray<DescriptorSetSlot> slots;
+    bytebuf inlineData;
+  };
+
+  struct SingleActionSnapshot
+  {
+    uint32_t eventId = 0;
+    VulkanRenderState renderState;
+    rdcarray<APIEvent> actionEvents;
+    rdcarray<ActionSnapshotDescriptors> descriptorSets;
+    rdcarray<ActionSnapshotResource> resources;
+    rdcarray<ActionSnapshotMemory> memories;
+    uint64_t totalBytes = 0;
+    bool usesPushConstants = false;
+  };
+
+  RDResult BuildSingleActionSnapshot(uint32_t eventId, SingleActionSnapshot &snapshot);
+  RDResult PackImageInitialContents(ActionSnapshotResource &resource);
+  RDResult WriteSingleActionCapture(const SingleActionSnapshot &snapshot, const rdcstr &path);
+
   bool FetchShaderFeedback(uint32_t eventId);
   void ClearFeedbackCache();
 

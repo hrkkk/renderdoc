@@ -1758,6 +1758,70 @@ bool WrappedVulkan::Serialise_InitialState(SerialiserType &ser, ResourceId id, V
   return ret;
 }
 
+bool WrappedVulkan::Serialise_InitialStateFromBytes(WriteSerialiser &ser, ResourceId id,
+                                                     VkResourceType type,
+                                                     const bytebuf &contents)
+{
+  if(type != eResDeviceMemory && type != eResImage)
+  {
+    RDCERR("CPU-backed initial contents are unsupported for resource type %s", ToStr(type).c_str());
+    return false;
+  }
+
+  SERIALISE_ELEMENT(type);
+  SERIALISE_ELEMENT(id).TypedAs(NameOfType(type)).Important();
+
+  bool IsSparse = false;
+  SERIALISE_ELEMENT(IsSparse);
+
+  uint64_t ContentsSize = contents.size();
+  SERIALISE_ELEMENT(ContentsSize);
+
+  byte *Contents = ContentsSize > 0 ? const_cast<byte *>(contents.data()) : NULL;
+  ser.Serialise("Contents"_lit, Contents, ContentsSize, SerialiserFlags::NoFlags).Important();
+
+  return !ser.IsErrored();
+}
+
+bool WrappedVulkan::Serialise_DescriptorInitialState(
+    WriteSerialiser &ser, ResourceId id, const rdcarray<DescriptorSetSlot> &slots,
+    const bytebuf &inlineData)
+{
+  VkResourceType type = eResDescriptorSet;
+  SERIALISE_ELEMENT(type);
+  SERIALISE_ELEMENT(id).TypedAs(NameOfType(type)).Important();
+
+  DescriptorSetSlot *Bindings =
+      slots.empty() ? NULL : const_cast<DescriptorSetSlot *>(slots.data());
+  uint32_t NumBindings = (uint32_t)slots.size();
+
+  ser.SetLazyThreshold(1000);
+  SERIALISE_ELEMENT_ARRAY(Bindings, NumBindings);
+  SERIALISE_ELEMENT(NumBindings).Important();
+  ser.SetLazyThreshold(0);
+
+  if(ser.VersionAtLeast(0x12))
+  {
+    bytebuf InlineData = inlineData;
+    SERIALISE_ELEMENT(InlineData);
+  }
+
+  return !ser.IsErrored();
+}
+
+bool WrappedVulkan::Serialise_InitialContentsListFromIds(WriteSerialiser &ser,
+                                                          const rdcarray<ResourceId> &ids)
+{
+  rdcarray<ResourceManagerInternal::WrittenRecord> NeededInitials;
+  NeededInitials.reserve(ids.size());
+
+  for(ResourceId id : ids)
+    NeededInitials.push_back({id, true});
+
+  SERIALISE_ELEMENT(NeededInitials);
+  return !ser.IsErrored();
+}
+
 template bool WrappedVulkan::Serialise_InitialState(ReadSerialiser &ser, ResourceId id,
                                                     VkResourceRecord *record,
                                                     const VkInitialContents *initial);

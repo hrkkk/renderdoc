@@ -1090,6 +1090,18 @@ texture to something compatible with the target file format.
 )");
   virtual ResultDetails SaveTexture(const TextureSave &saveData, const rdcstr &path) = 0;
 
+  DOCUMENT(R"(Create a standalone capture containing a single action.
+
+This is currently an experimental operation and is only implemented by replay drivers which can
+snapshot the API state immediately before an action and serialise that state into a new capture.
+
+:param int eventId: The event ID of the action to export.
+:param str path: The path where the new ``.rdc`` file will be written.
+:return: The result of the operation.
+:rtype: ResultDetails
+)");
+  virtual ResultDetails SaveSingleActionCapture(uint32_t eventId, const rdcstr &path) = 0;
+
   DOCUMENT(R"(Retrieve the generated data from one of the geometry processing shader stages.
 
 :param int instance: The index of the instance to retrieve data for, or 0 for non-instanced draws.

@@ -1716,6 +1716,9 @@ bool WrappedVulkan::Serialise_vkBindBufferMemory(SerialiserType &ser, VkDevice d
     GetResourceDesc(memId).derivedResources.push_back(resId);
     GetResourceDesc(resId).parentResources.push_back(memId);
 
+    bufInfo.boundMemory = memId;
+    bufInfo.memoryOffset = memoryOffset;
+
     AddResourceCurChunk(memId);
     AddResourceCurChunk(resId);
 
@@ -3502,6 +3505,9 @@ bool WrappedVulkan::Serialise_vkBindBufferMemory2(SerialiserType &ser, VkDevice 
 
       GetResourceDesc(memId).derivedResources.push_back(resId);
       GetResourceDesc(resId).parentResources.push_back(memId);
+
+      bufInfo.boundMemory = memId;
+      bufInfo.memoryOffset = bindInfo.memoryOffset;
 
       AddResourceCurChunk(memId);
       AddResourceCurChunk(resId);

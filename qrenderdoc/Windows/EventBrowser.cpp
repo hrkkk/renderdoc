@@ -5635,6 +5635,7 @@ void EventBrowser::events_contextMenu(const QPoint &pos)
   QAction collapseAll(tr("&Collapse All"), this);
   QAction toggleBookmark(tr("Toggle &Bookmark"), this);
   QAction selectCols(tr("&Select Columns..."), this);
+  QAction exportSingleAction(tr("Export Action as RDC..."), this);
   QAction rgpSelect(tr("Select &RGP Event"), this);
   rgpSelect.setIcon(Icons::connect());
 
@@ -5642,6 +5643,20 @@ void EventBrowser::events_contextMenu(const QPoint &pos)
   contextMenu.addAction(&collapseAll);
   contextMenu.addAction(&toggleBookmark);
   contextMenu.addAction(&selectCols);
+
+  const bool eventContextMenu = sender() == ui->events;
+  const ActionDescription *selectedAction =
+      eventContextMenu && index.isValid() ? m_Ctx.GetAction(GetSelectedEID(index)) : NULL;
+  const ActionFlags exportable = ActionFlags::Drawcall | ActionFlags::MeshDispatch |
+                                 ActionFlags::Dispatch | ActionFlags::Copy | ActionFlags::Resolve |
+                                 ActionFlags::Clear;
+  const bool canExportAction = m_Ctx.APIProps().pipelineType == GraphicsAPI::Vulkan &&
+                               selectedAction && (selectedAction->flags & exportable) &&
+                               !(selectedAction->flags &
+                                 (ActionFlags::MultiAction | ActionFlags::Indirect));
+
+  contextMenu.addAction(&exportSingleAction);
+  exportSingleAction.setEnabled(canExportAction);
 
   expandAll.setIcon(Icons::arrow_out());
   collapseAll.setIcon(Icons::arrow_in());
@@ -5661,6 +5676,38 @@ void EventBrowser::events_contextMenu(const QPoint &pos)
   QObject::connect(&toggleBookmark, &QAction::triggered, this, &EventBrowser::on_bookmark_clicked);
 
   QObject::connect(&selectCols, &QAction::triggered, this, &EventBrowser::on_colSelect_clicked);
+
+  QObject::connect(&exportSingleAction, &QAction::triggered, [this, selectedAction]() {
+    if(selectedAction == NULL)
+      return;
+
+    QFileInfo captureInfo(m_Ctx.GetCaptureFilename());
+    QString suggested = captureInfo.dir().filePath(
+        QFormatStr("%1_eid%2.rdc").arg(captureInfo.completeBaseName()).arg(selectedAction->eventId));
+    QString filename = RDDialog::getSaveFileName(
+        this, tr("Export Action as RDC"), suggested, tr("RenderDoc captures (*.rdc)"));
+
+    if(filename.isEmpty())
+      return;
+
+    if(!filename.endsWith(lit(".rdc"), Qt::CaseInsensitive))
+      filename += lit(".rdc");
+
+    const uint32_t eventId = selectedAction->eventId;
+    m_Ctx.Replay().AsyncInvoke([this, eventId, filename](IReplayController *r) {
+      ResultDetails result = r->SaveSingleActionCapture(eventId, filename);
+      const bool success = result.OK();
+      const QString message = result.Message();
+
+      GUIInvoke::call(this, [this, success, filename, message]() {
+        if(success)
+          RDDialog::information(this, tr("Action export complete"),
+                                tr("Saved the action capture to %1").arg(filename));
+        else
+          RDDialog::critical(this, tr("Action export failed"), message);
+      });
+    });
+  });
 
   IRGPInterop *rgp = m_Ctx.GetRGPInterop();
   if(rgp && rgp->HasRGPEvent(m_Ctx.CurEvent()))

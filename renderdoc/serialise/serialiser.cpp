@@ -628,6 +628,9 @@ void Serialiser<SerialiserMode::Writing>::WriteStructuredFile(const SDFile &file
       ser = &scratchWriter;
       scratchWriter.m_ChunkMetadata = m_ChunkMetadata;
       scratchWriter.m_ChunkFlags = m_ChunkFlags;
+      // The metadata came from a completed structured chunk. BeginChunk expects the destination
+      // serialiser to have no active chunk, and will set this ID again itself.
+      scratchWriter.m_ChunkMetadata.chunkID = 0;
     }
 
     m_ChunkMetadata.chunkID = 0;

@@ -259,6 +259,14 @@ public:
 
   virtual IReplayDriver *MakeDummyDriver() = 0;
 
+  // Exporting an action requires API-specific state snapshotting. Drivers opt into this operation
+  // rather than adding it to IRemoteDriver, since it is only available on a local replay device.
+  virtual RDResult CreateSingleActionCapture(uint32_t eventId, const rdcstr &path)
+  {
+    return RDResult(ResultCode::APIUnsupported,
+                    "This replay driver does not support single-action capture export");
+  }
+
   virtual rdcarray<WindowingSystem> GetSupportedWindowSystems() = 0;
 
   virtual AMDRGPControl *GetRGPControl() = 0;

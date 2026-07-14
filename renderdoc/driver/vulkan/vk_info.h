@@ -650,6 +650,9 @@ struct VulkanCreationInfo
     uint64_t gpuAddress;
     bool external;
 
+    ResourceId boundMemory;
+    uint64_t memoryOffset;
+
     VkMemoryRequirements mrq;
 
     ResourceId inlineDescriptorId;

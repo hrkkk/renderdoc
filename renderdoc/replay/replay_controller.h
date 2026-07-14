@@ -229,6 +229,7 @@ public:
   bytebuf GetTextureData(ResourceId buff, const Subresource &sub);
 
   ResultDetails SaveTexture(const TextureSave &saveData, const rdcstr &path);
+  ResultDetails SaveSingleActionCapture(uint32_t eventId, const rdcstr &path);
 
   rdcarray<ShaderVariable> GetCBufferVariableContents(ResourceId pipeline, ResourceId shader,
                                                       ShaderStage stage, const rdcstr &entryPoint,

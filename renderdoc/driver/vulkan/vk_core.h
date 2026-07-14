@@ -421,6 +421,7 @@ private:
 
   uint64_t m_TimeBase = 0;
   double m_TimeFrequency = 1.0f;
+  bool m_StoreStructuredBuffers = false;
   SDFile *m_StructuredFile;
   SDFile *m_StoredStructuredData;
 
@@ -1411,6 +1412,15 @@ public:
   template <typename SerialiserType>
   bool Serialise_InitialState(SerialiserType &ser, ResourceId id, VkResourceRecord *record,
                               const VkInitialContents *initial);
+  bool Serialise_InitialStateFromBytes(WriteSerialiser &ser, ResourceId id, VkResourceType type,
+                                       const bytebuf &contents);
+  bool Serialise_DescriptorInitialState(WriteSerialiser &ser, ResourceId id,
+                                        const rdcarray<DescriptorSetSlot> &slots,
+                                        const bytebuf &inlineData);
+  bool Serialise_InitialContentsListFromIds(WriteSerialiser &ser,
+                                             const rdcarray<ResourceId> &ids);
+  bool Serialise_BeginCaptureFrameFromSnapshot(
+      WriteSerialiser &ser, const rdcarray<rdcpair<ResourceId, ImageState>> &imageStates);
   void Create_InitialState(ResourceId id, WrappedVkRes *live, bool hasData);
   void Apply_InitialState(WrappedVkRes *live, VkInitialContents &initial);
 

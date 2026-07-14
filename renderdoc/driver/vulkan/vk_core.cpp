@@ -2685,6 +2685,32 @@ bool WrappedVulkan::Serialise_BeginCaptureFrame(SerialiserType &ser)
   return true;
 }
 
+bool WrappedVulkan::Serialise_BeginCaptureFrameFromSnapshot(
+    WriteSerialiser &ser, const rdcarray<rdcpair<ResourceId, ImageState>> &imageStates)
+{
+  uint32_t NumImages = (uint32_t)imageStates.size();
+  SERIALISE_ELEMENT(NumImages).Important();
+
+  for(const rdcpair<ResourceId, ImageState> &snapshot : imageStates)
+  {
+    ResourceId Image = snapshot.first;
+    SERIALISE_ELEMENT(Image).TypedAs("VkImage"_lit);
+
+    ::ImageState ImageState = snapshot.second;
+    ImageState.BeginCapture();
+    ImageState.FixupStorageReferences();
+    SERIALISE_ELEMENT(ImageState);
+  }
+
+  if(ser.VersionAtLeast(0x19))
+  {
+    uint32_t numAnnotations = 0;
+    SERIALISE_ELEMENT(numAnnotations);
+  }
+
+  return !ser.IsErrored();
+}
+
 void WrappedVulkan::StartFrameCapture(DeviceOwnedWindow devWnd)
 {
   if(!IsBackgroundCapturing(m_State))
@@ -3567,6 +3593,8 @@ RDResult WrappedVulkan::ReadLogInitialisation(RDCFile *rdc, bool storeStructured
 
   GetResourceManager()->SetState(m_State);
 
+  m_StoreStructuredBuffers = storeStructuredBuffers;
+
   if(sectionIdx < 0)
     RETURN_ERROR_RESULT(ResultCode::FileCorrupted, "File does not contain captured API data");
 
@@ -3845,8 +3873,9 @@ RDResult WrappedVulkan::ContextReplayLog(CaptureState readType, uint32_t startEv
 
   if(IsLoading(m_State) || IsStructuredExporting(m_State))
   {
-    ser.ConfigureStructuredExport(&GetChunkName, IsStructuredExporting(m_State), m_TimeBase,
-                                  m_TimeFrequency);
+    ser.ConfigureStructuredExport(&GetChunkName,
+                                  IsStructuredExporting(m_State) || m_StoreStructuredBuffers,
+                                  m_TimeBase, m_TimeFrequency);
 
     ser.GetStructuredFile().Swap(*m_StructuredFile);
 
