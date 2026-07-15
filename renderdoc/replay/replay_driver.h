@@ -267,6 +267,15 @@ public:
                     "This replay driver does not support single-action capture export");
   }
 
+  virtual RDResult CreateActionRangeCapture(uint32_t firstEventId, uint32_t lastEventId,
+                                            const rdcstr &path)
+  {
+    if(firstEventId == lastEventId)
+      return CreateSingleActionCapture(firstEventId, path);
+    return RDResult(ResultCode::APIUnsupported,
+                    "This replay driver does not support action-range capture export");
+  }
+
   virtual rdcarray<WindowingSystem> GetSupportedWindowSystems() = 0;
 
   virtual AMDRGPControl *GetRGPControl() = 0;

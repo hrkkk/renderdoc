@@ -23,6 +23,7 @@
  ******************************************************************************/
 
 #include "EventBrowser.h"
+#include <algorithm>
 #include <QAbstractItemModel>
 #include <QAbstractSpinBox>
 #include <QComboBox>
@@ -3807,6 +3808,7 @@ EventBrowser::EventBrowser(ICaptureContext &ctx, QWidget *parent)
   ui->events->setIgnoreIconSize(true);
 
   ui->events->setColoredTreeLineWidth(3.0f);
+  ui->events->setSelectionMode(QAbstractItemView::ExtendedSelection);
 
   // set up default section layout. This will be overridden in restoreState()
   ui->events->header()->resizeSection(COL_EID, 80);
@@ -5650,10 +5652,39 @@ void EventBrowser::events_contextMenu(const QPoint &pos)
   const ActionFlags exportable = ActionFlags::Drawcall | ActionFlags::MeshDispatch |
                                  ActionFlags::Dispatch | ActionFlags::Copy | ActionFlags::Resolve |
                                  ActionFlags::Clear;
+  QList<uint32_t> selectedDrawEvents;
+  if(eventContextMenu && index.isValid())
+  {
+    const QModelIndexList rows = ui->events->selectionModel()->selectedRows(COL_EID);
+    for(const QModelIndex &row : rows)
+    {
+      const ActionDescription *action = m_Ctx.GetAction(GetSelectedEID(row));
+      if(action && action->flags & (ActionFlags::Drawcall | ActionFlags::MeshDispatch) &&
+         !(action->flags & (ActionFlags::MultiAction | ActionFlags::Indirect)) &&
+         !selectedDrawEvents.contains(action->eventId))
+        selectedDrawEvents.push_back(action->eventId);
+    }
+  }
+
+  // A context click outside the existing selection addresses only the clicked row. Do not export
+  // a stale multi-selection when the user right-clicks a different action.
+  if(selectedAction && !selectedDrawEvents.contains(selectedAction->eventId))
+    selectedDrawEvents.clear();
+
+  if(selectedAction && selectedDrawEvents.empty() &&
+     selectedAction->flags & (ActionFlags::Drawcall | ActionFlags::MeshDispatch) &&
+     !(selectedAction->flags & (ActionFlags::MultiAction | ActionFlags::Indirect)))
+    selectedDrawEvents.push_back(selectedAction->eventId);
+
+  std::sort(selectedDrawEvents.begin(), selectedDrawEvents.end());
+  if(selectedDrawEvents.size() > 1)
+    exportSingleAction.setText(tr("Export Draw Range as RDC..."));
+
+  const bool singleExportable = selectedAction && (selectedAction->flags & exportable) &&
+                                !(selectedAction->flags &
+                                  (ActionFlags::MultiAction | ActionFlags::Indirect));
   const bool canExportAction = m_Ctx.APIProps().pipelineType == GraphicsAPI::Vulkan &&
-                               selectedAction && (selectedAction->flags & exportable) &&
-                               !(selectedAction->flags &
-                                 (ActionFlags::MultiAction | ActionFlags::Indirect));
+                               (selectedDrawEvents.size() > 1 || singleExportable);
 
   contextMenu.addAction(&exportSingleAction);
   exportSingleAction.setEnabled(canExportAction);
@@ -5677,15 +5708,23 @@ void EventBrowser::events_contextMenu(const QPoint &pos)
 
   QObject::connect(&selectCols, &QAction::triggered, this, &EventBrowser::on_colSelect_clicked);
 
-  QObject::connect(&exportSingleAction, &QAction::triggered, [this, selectedAction]() {
+  QObject::connect(&exportSingleAction, &QAction::triggered,
+                   [this, selectedAction, selectedDrawEvents]() {
     if(selectedAction == NULL)
       return;
 
+    const bool range = selectedDrawEvents.size() > 1;
+    const uint32_t firstEventId = range ? selectedDrawEvents.front() : selectedAction->eventId;
+    const uint32_t lastEventId = range ? selectedDrawEvents.back() : selectedAction->eventId;
+
     QFileInfo captureInfo(m_Ctx.GetCaptureFilename());
+    QString suffix = range ? QFormatStr("eid%1-%2").arg(firstEventId).arg(lastEventId)
+                           : QFormatStr("eid%1").arg(firstEventId);
     QString suggested = captureInfo.dir().filePath(
-        QFormatStr("%1_eid%2.rdc").arg(captureInfo.completeBaseName()).arg(selectedAction->eventId));
+        QFormatStr("%1_%2.rdc").arg(captureInfo.completeBaseName()).arg(suffix));
     QString filename = RDDialog::getSaveFileName(
-        this, tr("Export Action as RDC"), suggested, tr("RenderDoc captures (*.rdc)"));
+        this, range ? tr("Export Draw Range as RDC") : tr("Export Action as RDC"), suggested,
+        tr("RenderDoc captures (*.rdc)"));
 
     if(filename.isEmpty())
       return;
@@ -5693,9 +5732,11 @@ void EventBrowser::events_contextMenu(const QPoint &pos)
     if(!filename.endsWith(lit(".rdc"), Qt::CaseInsensitive))
       filename += lit(".rdc");
 
-    const uint32_t eventId = selectedAction->eventId;
-    m_Ctx.Replay().AsyncInvoke([this, eventId, filename](IReplayController *r) {
-      ResultDetails result = r->SaveSingleActionCapture(eventId, filename);
+    m_Ctx.Replay().AsyncInvoke(
+        [this, firstEventId, lastEventId, range, filename](IReplayController *r) {
+      ResultDetails result = range
+                                 ? r->SaveActionRangeCapture(firstEventId, lastEventId, filename)
+                                 : r->SaveSingleActionCapture(firstEventId, filename);
       const bool success = result.OK();
       const QString message = result.Message();
 

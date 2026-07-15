@@ -1102,6 +1102,20 @@ snapshot the API state immediately before an action and serialise that state int
 )");
   virtual ResultDetails SaveSingleActionCapture(uint32_t eventId, const rdcstr &path) = 0;
 
+  DOCUMENT(R"(Create a standalone capture containing every draw in a continuous event range.
+
+The first and last events must identify exportable draws in the same Vulkan render pass. Draws in
+intermediate subpasses are included automatically.
+
+:param int firstEventId: The event ID of the first draw to export.
+:param int lastEventId: The event ID of the last draw to export.
+:param str path: The path where the new ``.rdc`` file will be written.
+:return: The result of the operation.
+:rtype: ResultDetails
+)");
+  virtual ResultDetails SaveActionRangeCapture(uint32_t firstEventId, uint32_t lastEventId,
+                                               const rdcstr &path) = 0;
+
   DOCUMENT(R"(Retrieve the generated data from one of the geometry processing shader stages.
 
 :param int instance: The index of the instance to retrieve data for, or 0 for non-instanced draws.

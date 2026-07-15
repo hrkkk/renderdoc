@@ -2698,6 +2698,17 @@ bool WrappedVulkan::Serialise_BeginCaptureFrameFromSnapshot(
 
     ::ImageState ImageState = snapshot.second;
     ImageState.BeginCapture();
+
+    // This state comes from a physical action snapshot, not from the real beginning of the
+    // source frame. Its packed initial contents must be restored before every full replay of the
+    // trimmed capture. BeginCapture() deliberately clears the source frame's references above, so
+    // mark every snapshotted subresource as read-before-write afterwards. The ignored queue family
+    // and unknown layout leave the captured ownership and layout unchanged.
+    ImageState.Update(
+        ImageState.GetImageInfo().FullRange(),
+        ImageSubresourceState(VK_QUEUE_FAMILY_IGNORED, UNKNOWN_PREV_IMG_LAYOUT,
+                              eFrameRef_ReadBeforeWrite),
+        ComposeFrameRefsDisjoint);
     ImageState.FixupStorageReferences();
     SERIALISE_ELEMENT(ImageState);
   }

@@ -1476,6 +1476,35 @@ ResultDetails ReplayController::SaveSingleActionCapture(uint32_t eventId, const 
   return result;
 }
 
+ResultDetails ReplayController::SaveActionRangeCapture(uint32_t firstEventId, uint32_t lastEventId,
+                                                       const rdcstr &path)
+{
+  CHECK_REPLAY_THREAD();
+
+  if(path.empty())
+    return RDResult(ResultCode::InvalidParameter, "The output path must not be empty");
+  if(firstEventId > lastEventId)
+    return RDResult(ResultCode::InvalidParameter,
+                    "The first action event must not be after the last action event");
+
+  ActionDescription *first = GetActionByEID(firstEventId);
+  ActionDescription *last = GetActionByEID(lastEventId);
+  const ActionFlags draws = ActionFlags::Drawcall | ActionFlags::MeshDispatch;
+  if(first == NULL || last == NULL || !(first->flags & draws) || !(last->flags & draws) ||
+     first->flags & (ActionFlags::MultiAction | ActionFlags::Indirect) ||
+     last->flags & (ActionFlags::MultiAction | ActionFlags::Indirect))
+  {
+    return RDResult(ResultCode::InvalidParameter,
+                    "The action range endpoints must be direct Vulkan draw actions");
+  }
+
+  RDResult result = m_pDevice->CreateActionRangeCapture(firstEventId, lastEventId, path);
+
+  SetFrameEvent(m_EventID, true);
+
+  return result;
+}
+
 rdcarray<PixelModification> ReplayController::PixelHistory(ResourceId target, uint32_t x, uint32_t y,
                                                            const Subresource &sub, CompType typeCast)
 {

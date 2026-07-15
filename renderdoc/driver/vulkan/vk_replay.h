@@ -373,6 +373,8 @@ public:
   void ReplayLog(uint32_t endEventID, ReplayLogType replayType);
   SDFile *GetStructuredFile();
   RDResult CreateSingleActionCapture(uint32_t eventId, const rdcstr &path);
+  RDResult CreateActionRangeCapture(uint32_t firstEventId, uint32_t lastEventId,
+                                    const rdcstr &path);
 
   rdcarray<uint32_t> GetPassEvents(uint32_t eventId);
 
@@ -516,10 +518,13 @@ private:
   {
     ResourceId id;
     rdcarray<ResourceUsage> usages;
+    rdcarray<rdcpair<uint64_t, uint64_t>> requiredBufferRanges;
+    rdcarray<Subresource> requiredSubresources;
     rdcarray<ActionSnapshotSubresource> subresources;
     bytebuf initialContents;
     ImageState imageState;
     bool isBuffer = false;
+    bool partialImageContents = false;
   };
 
   struct ActionSnapshotMemory
@@ -538,7 +543,12 @@ private:
   struct SingleActionSnapshot
   {
     uint32_t eventId = 0;
+    uint32_t lastEventId = 0;
+    uint32_t firstSubpass = 0;
+    uint32_t lastSubpass = 0;
     VulkanRenderState renderState;
+    rdcarray<uint32_t> selectedEventIds;
+    std::map<uint32_t, VulkanRenderState> actionStates;
     rdcarray<APIEvent> actionEvents;
     rdcarray<ActionSnapshotDescriptors> descriptorSets;
     rdcarray<ActionSnapshotResource> resources;
@@ -547,7 +557,13 @@ private:
     bool usesPushConstants = false;
   };
 
-  RDResult BuildSingleActionSnapshot(uint32_t eventId, SingleActionSnapshot &snapshot);
+  RDResult BuildSingleActionSnapshot(uint32_t eventId, SingleActionSnapshot &snapshot,
+                                     bool captureContents = true, bool fetchFeedback = true);
+  RDResult AddActionSnapshotResource(uint32_t eventId, ResourceId id,
+                                     SingleActionSnapshot &snapshot);
+  RDResult BuildActionRangeSnapshot(uint32_t firstEventId, uint32_t lastEventId,
+                                    SingleActionSnapshot &snapshot);
+  RDResult CaptureActionSnapshotResources(uint32_t eventId, SingleActionSnapshot &snapshot);
   RDResult PackImageInitialContents(ActionSnapshotResource &resource);
   RDResult WriteSingleActionCapture(const SingleActionSnapshot &snapshot, const rdcstr &path);
 

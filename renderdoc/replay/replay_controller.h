@@ -230,6 +230,8 @@ public:
 
   ResultDetails SaveTexture(const TextureSave &saveData, const rdcstr &path);
   ResultDetails SaveSingleActionCapture(uint32_t eventId, const rdcstr &path);
+  ResultDetails SaveActionRangeCapture(uint32_t firstEventId, uint32_t lastEventId,
+                                       const rdcstr &path);
 
   rdcarray<ShaderVariable> GetCBufferVariableContents(ResourceId pipeline, ResourceId shader,
                                                       ShaderStage stage, const rdcstr &entryPoint,
