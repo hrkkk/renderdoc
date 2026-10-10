@@ -49,12 +49,75 @@
 
 RDOC_EXTERN_CONFIG(bool, Vulkan_Debug_SingleSubmitFlushing);
 
+RDOC_CONFIG(uint32_t, Vulkan_ActionExport_MaxSnapshotMiB, 2048,
+            "Maximum initial-contents snapshot size for Vulkan action export, in MiB. Includes "
+            "whole backing-memory allocations and packed images, not compressed RDC size. "
+            "Minimum 1 MiB; temporary copies can require additional memory.");
+
 static const char *SPIRVDisassemblyTarget = "SPIR-V (RenderDoc)";
 static const char *AMDShaderInfoTarget = "AMD_shader_info";
 static const char *KHRExecutablePropertiesTarget = "KHR_pipeline_executable_properties";
 
 namespace
 {
+uint64_t ActionSnapshotByteLimit()
+{
+  const uint64_t mib = 1024ULL * 1024ULL;
+  const uint64_t limitMiB = RDCMAX(1U, Vulkan_ActionExport_MaxSnapshotMiB());
+  // Snapshot byte arrays use size_t, including in 32-bit replay builds.
+  return RDCMIN(limitMiB, uint64_t(~size_t(0)) / mib) * mib;
+}
+
+RDResult ActionSnapshotLimitExceeded(const char *contents, uint64_t byteLimit)
+{
+  return RDResult(ResultCode::OutOfMemory,
+                  StringFormat::Fmt("%s exceeded the action exporter limit of %llu MiB; adjust "
+                                    "Vulkan.ActionExport.MaxSnapshotMiB to raise the limit",
+                                    contents, byteLimit / (1024ULL * 1024ULL)));
+}
+
+RDResult AppendDepthStencilInitialContents(VkFormat format, size_t pixelCount,
+                                          const bytebuf &readback, bytebuf &contents)
+{
+  size_t pixelStride = 4;
+  size_t depthStride = 4;
+  size_t stencilByte = 3;
+  if(format == VK_FORMAT_D16_UNORM_S8_UINT)
+  {
+    depthStride = 2;
+    stencilByte = 2;
+  }
+  else if(format == VK_FORMAT_D32_SFLOAT_S8_UINT)
+  {
+    pixelStride = 8;
+    stencilByte = 4;
+  }
+  else if(format != VK_FORMAT_D24_UNORM_S8_UINT)
+  {
+    return RDResult(ResultCode::APIUnsupported, "Unsupported depth/stencil snapshot format");
+  }
+
+  if(pixelCount > readback.size() / pixelStride)
+    return RDResult(ResultCode::DataNotAvailable, "Depth/stencil snapshot readback is incomplete");
+
+  // GetTextureData returns interleaved pixels. Native single-sample initial contents instead
+  // contain a depth plane followed by a separately aligned, one-byte-per-pixel stencil plane.
+  const size_t depthOffset = AlignUp(contents.size(), size_t(4));
+  const size_t stencilOffset = AlignUp(depthOffset + pixelCount * depthStride, size_t(4));
+  contents.resize(stencilOffset + pixelCount);
+  for(size_t pixel = 0; pixel < pixelCount; ++pixel)
+  {
+    const byte *src = readback.data() + pixel * pixelStride;
+    byte *dst = contents.data() + depthOffset + pixel * depthStride;
+    memcpy(dst, src, depthStride);
+    if(format == VK_FORMAT_D24_UNORM_S8_UINT)
+      dst[3] = 0;    // stencil occupies this byte in the interleaved readback, not the depth plane
+    contents[stencilOffset + pixel] = src[stencilByte];
+  }
+
+  return ResultCode::Succeeded;
+}
+
 struct BorrowedStructuredFile : public SDFile
 {
   ~BorrowedStructuredFile()
@@ -1269,6 +1332,7 @@ RDResult VulkanReplay::BuildActionRangeSnapshot(uint32_t firstEventId, uint32_t 
   // of triggering an expensive GPU readback.
   std::map<ResourceId, rdcarray<Subresource>> requiredImageSubresources;
   std::map<ResourceId, rdcarray<rdcpair<uint64_t, uint64_t>>> requiredBufferRanges;
+  std::set<ResourceId> dynamicallyOffsetBuffers;
   auto addImageViewSubresources = [&](ResourceId viewId) {
     auto view = m_pDriver->m_CreationInfo.m_ImageView.find(viewId);
     if(view == m_pDriver->m_CreationInfo.m_ImageView.end())
@@ -1319,6 +1383,15 @@ RDResult VulkanReplay::BuildActionRangeSnapshot(uint32_t firstEventId, uint32_t 
         }
 
         auto buffer = m_pDriver->m_CreationInfo.m_Buffer.find(bufferId);
+        if(buffer != m_pDriver->m_CreationInfo.m_Buffer.end() &&
+           (slot.type == DescriptorSlotType::UniformBufferDynamic ||
+            slot.type == DescriptorSlotType::StorageBufferDynamic))
+        {
+          // slot.offset is only the descriptor's static base. Selected draws may add different
+          // dynamic offsets, which the range state reconstruction does not currently track.
+          // Snapshot the whole buffer rather than leaving the actual shader reads zero-filled.
+          dynamicallyOffsetBuffers.insert(bufferId);
+        }
         if(buffer != m_pDriver->m_CreationInfo.m_Buffer.end() && offset < buffer->second.size)
         {
           size = RDCMIN(size, buffer->second.size - offset);
@@ -1345,7 +1418,8 @@ RDResult VulkanReplay::BuildActionRangeSnapshot(uint32_t firstEventId, uint32_t 
     }
 
     auto ranges = requiredBufferRanges.find(resource.id);
-    if(resource.isBuffer && ranges != requiredBufferRanges.end())
+    if(resource.isBuffer && ranges != requiredBufferRanges.end() &&
+       dynamicallyOffsetBuffers.find(resource.id) == dynamicallyOffsetBuffers.end())
     {
       bool shaderOnly = true;
       for(const EventUsage &use : m_pDriver->m_ResourceUses[resource.id])
@@ -1409,11 +1483,12 @@ RDResult VulkanReplay::BuildActionRangeSnapshot(uint32_t firstEventId, uint32_t 
     }
   }
 
-  static const uint64_t MaxSnapshotBytes = 512ULL * 1024ULL * 1024ULL;
+  const uint64_t MaxSnapshotBytes = ActionSnapshotByteLimit();
   if(estimatedSnapshotBytes > MaxSnapshotBytes)
     return RDResult(ResultCode::OutOfMemory,
                     StringFormat::Fmt("Action range needs approximately %llu MiB of initial "
-                                      "contents; the exporter limit is %llu MiB",
+                                      "contents; the exporter limit is %llu MiB. Adjust "
+                                      "Vulkan.ActionExport.MaxSnapshotMiB to raise the limit",
                                       estimatedSnapshotBytes / (1024ULL * 1024ULL),
                                       MaxSnapshotBytes / (1024ULL * 1024ULL)));
 
@@ -1670,7 +1745,7 @@ RDResult VulkanReplay::BuildSingleActionSnapshot(uint32_t eventId, SingleActionS
       resourceIds.push_back(imageId);
   }
 
-  static const uint64_t MaxSnapshotBytes = 512ULL * 1024ULL * 1024ULL;
+  const uint64_t MaxSnapshotBytes = ActionSnapshotByteLimit();
   uint64_t estimatedBytes = 0;
 
   for(ResourceId id : resourceIds)
@@ -1750,7 +1825,8 @@ RDResult VulkanReplay::BuildSingleActionSnapshot(uint32_t eventId, SingleActionS
       return RDResult(
           ResultCode::OutOfMemory,
           StringFormat::Fmt("Action %u needs at least %llu MiB of resource snapshots; the "
-                            "experimental exporter is limited to %llu MiB",
+                            "exporter is limited to %llu MiB. Adjust "
+                            "Vulkan.ActionExport.MaxSnapshotMiB to raise the limit",
                             eventId, estimatedBytes / (1024ULL * 1024ULL),
                             MaxSnapshotBytes / (1024ULL * 1024ULL)));
     }
@@ -1812,8 +1888,7 @@ RDResult VulkanReplay::BuildSingleActionSnapshot(uint32_t eventId, SingleActionS
       if(memory == NULL)
       {
         if(memorySize > MaxSnapshotBytes - snapshot.totalBytes)
-          return RDResult(ResultCode::OutOfMemory,
-                          "Backing memory snapshots exceeded the experimental 512 MiB limit");
+          return ActionSnapshotLimitExceeded("Backing memory snapshots", MaxSnapshotBytes);
 
         ActionSnapshotMemory newMemory;
         newMemory.id = buffer.boundMemory;
@@ -1868,8 +1943,7 @@ RDResult VulkanReplay::BuildSingleActionSnapshot(uint32_t eventId, SingleActionS
           snapshot.totalBytes += sub.data.size();
           if(snapshot.totalBytes > MaxSnapshotBytes)
           {
-            return RDResult(ResultCode::OutOfMemory,
-                            "Resource snapshot exceeded the experimental 512 MiB limit");
+            return ActionSnapshotLimitExceeded("Resource snapshots", MaxSnapshotBytes);
           }
 
           resource.subresources.push_back(std::move(sub));
@@ -1888,8 +1962,7 @@ RDResult VulkanReplay::BuildSingleActionSnapshot(uint32_t eventId, SingleActionS
     snapshot.totalBytes -= unpackedSize;
     snapshot.totalBytes += resource.initialContents.size();
     if(snapshot.totalBytes > MaxSnapshotBytes)
-      return RDResult(ResultCode::OutOfMemory,
-                      "Packed initial contents exceeded the experimental 512 MiB limit");
+      return ActionSnapshotLimitExceeded("Packed initial contents", MaxSnapshotBytes);
 
     resource.subresources.clear();
   }
@@ -1955,7 +2028,7 @@ RDResult VulkanReplay::AddActionSnapshotResource(uint32_t eventId, ResourceId id
 RDResult VulkanReplay::CaptureActionSnapshotResources(uint32_t eventId,
                                                       SingleActionSnapshot &snapshot)
 {
-  static const uint64_t MaxSnapshotBytes = 512ULL * 1024ULL * 1024ULL;
+  const uint64_t MaxSnapshotBytes = ActionSnapshotByteLimit();
 
   for(ActionSnapshotResource &resource : snapshot.resources)
   {
@@ -1991,8 +2064,7 @@ RDResult VulkanReplay::CaptureActionSnapshotResources(uint32_t eventId,
       if(memory == NULL)
       {
         if(memorySize > MaxSnapshotBytes - snapshot.totalBytes)
-          return RDResult(ResultCode::OutOfMemory,
-                          "Backing memory snapshots exceeded the experimental 512 MiB limit");
+          return ActionSnapshotLimitExceeded("Backing memory snapshots", MaxSnapshotBytes);
 
         ActionSnapshotMemory newMemory;
         newMemory.id = buffer.boundMemory;
@@ -2065,8 +2137,7 @@ RDResult VulkanReplay::CaptureActionSnapshotResources(uint32_t eventId,
 
           snapshot.totalBytes += sub.data.size();
           if(snapshot.totalBytes > MaxSnapshotBytes)
-            return RDResult(ResultCode::OutOfMemory,
-                            "Resource snapshot exceeded the experimental 512 MiB limit");
+            return ActionSnapshotLimitExceeded("Resource snapshots", MaxSnapshotBytes);
           resource.subresources.push_back(std::move(sub));
         }
 
@@ -2081,8 +2152,7 @@ RDResult VulkanReplay::CaptureActionSnapshotResources(uint32_t eventId,
     snapshot.totalBytes -= unpackedSize;
     snapshot.totalBytes += resource.initialContents.size();
     if(snapshot.totalBytes > MaxSnapshotBytes)
-      return RDResult(ResultCode::OutOfMemory,
-                      "Packed initial contents exceeded the experimental 512 MiB limit");
+      return ActionSnapshotLimitExceeded("Packed initial contents", MaxSnapshotBytes);
     resource.subresources.clear();
   }
 
@@ -2112,8 +2182,8 @@ RDResult VulkanReplay::PackImageInitialContents(ActionSnapshotResource &resource
   const uint32_t sampleCount = RDCMAX(1U, (uint32_t)image.samples);
 
   // This order matches Prepare_InitialState: array layer first (with MSAA samples expanded as
-  // adjacent layers), then mip level. Each GetTextureData blob already contains depth followed by
-  // aligned stencil data when the image has both aspects.
+  // adjacent layers), then mip level. Single-sample depth/stencil readbacks must be deinterleaved
+  // into separate planes; multisample initial contents use the interleaved compute-copy layout.
   for(uint32_t slice = 0; slice < image.arrayLayers; ++slice)
   {
     for(uint32_t sample = 0; sample < sampleCount; ++sample)
@@ -2156,6 +2226,17 @@ RDResult VulkanReplay::PackImageInitialContents(ActionSnapshotResource &resource
                                               ToStr(resource.id).c_str(), mip, slice, sample));
 
           resource.initialContents.resize(resource.initialContents.size() + contentsSize);
+          continue;
+        }
+
+        if(sampleCount == 1 && IsDepthAndStencilFormat(image.format))
+        {
+          const size_t pixelCount = (size_t)GetByteSize(image.extent.width, image.extent.height,
+                                                       image.extent.depth, VK_FORMAT_S8_UINT, mip);
+          RDResult result = AppendDepthStencilInitialContents(image.format, pixelCount, found->data,
+                                                               resource.initialContents);
+          if(result != ResultCode::Succeeded)
+            return result;
           continue;
         }
 
@@ -2706,6 +2787,91 @@ RDResult VulkanReplay::WriteSingleActionCapture(const SingleActionSnapshot &snap
     }
   }
 
+  // Walk backwards between retained actions to remove viewport/scissor writes whose entire
+  // index range is overwritten before it can be consumed. Keep partially overwritten commands
+  // intact: an earlier multi-viewport write may still provide an untouched index.
+  std::set<uint32_t> redundantViewportScissorChunks;
+  std::set<uint32_t> overwrittenIndices[2];
+  uint32_t previousStateChunk[2] = {};
+  bool overwrittenCount[2] = {};
+  auto resetViewportScissor = [&]() {
+    for(uint32_t state = 0; state < 2; ++state)
+    {
+      overwrittenIndices[state].clear();
+      previousStateChunk[state] = 0;
+      overwrittenCount[state] = false;
+    }
+  };
+
+  for(size_t i = (size_t)lastSelectedChunk + 1; i-- > captureBeginIndex + 1;)
+  {
+    const SDChunk *chunk = source->chunks[i];
+    const SDObject *commandBuffer = chunk->FindChild("commandBuffer");
+    if(commandBuffer == NULL || commandBuffer->AsResourceId() != targetCommandBuffer)
+      continue;
+
+    const uint32_t chunkID = chunk->metadata.chunkID;
+    // Pipeline binds can invalidate dynamic state. Secondary execution and command-buffer
+    // recording boundaries must also prevent state elimination across independent scopes.
+    if(selectedChunks.find((uint32_t)i) != selectedChunks.end() ||
+       chunkID == (uint32_t)VulkanChunk::vkCmdBindPipeline ||
+       chunkID == (uint32_t)VulkanChunk::vkCmdExecuteCommands ||
+       chunkID == (uint32_t)VulkanChunk::vkBeginCommandBuffer ||
+       chunkID == (uint32_t)VulkanChunk::vkEndCommandBuffer)
+    {
+      resetViewportScissor();
+      continue;
+    }
+
+    const bool viewport = chunkID == (uint32_t)VulkanChunk::vkCmdSetViewport ||
+                          chunkID == (uint32_t)VulkanChunk::vkCmdSetViewportWithCount;
+    const bool scissor = chunkID == (uint32_t)VulkanChunk::vkCmdSetScissor ||
+                         chunkID == (uint32_t)VulkanChunk::vkCmdSetScissorWithCount;
+    if(!viewport && !scissor)
+      continue;
+
+    const uint32_t state = viewport ? 0 : 1;
+    const bool withCount = chunkID == (uint32_t)VulkanChunk::vkCmdSetViewportWithCount ||
+                           chunkID == (uint32_t)VulkanChunk::vkCmdSetScissorWithCount;
+    // Ordinary and WithCount commands have different count semantics. Be conservative when
+    // the two forms are interleaved rather than treating one as a replacement for the other.
+    if(previousStateChunk[state] != chunkID)
+    {
+      overwrittenIndices[state].clear();
+      overwrittenCount[state] = false;
+      previousStateChunk[state] = chunkID;
+    }
+
+    const SDObject *first = chunk->FindChild(viewport ? "firstViewport" : "firstScissor");
+    const SDObject *count = chunk->FindChild(viewport ? "viewportCount" : "scissorCount");
+    const SDObject *values = chunk->FindChild(viewport ? "pViewports" : "pScissors");
+    if((!withCount && first == NULL) || count == NULL || values == NULL ||
+       count->AsUInt32() != values->NumChildren())
+    {
+      overwrittenIndices[state].clear();
+      overwrittenCount[state] = false;
+      continue;
+    }
+
+    const uint32_t firstIndex = withCount ? 0 : first->AsUInt32();
+    const uint32_t indexCount = count->AsUInt32();
+    if(firstIndex > ~0U - indexCount)
+    {
+      overwrittenIndices[state].clear();
+      overwrittenCount[state] = false;
+      continue;
+    }
+
+    bool redundant = !withCount || overwrittenCount[state];
+    for(uint32_t index = firstIndex; index < firstIndex + indexCount; ++index)
+      if(overwrittenIndices[state].insert(index).second)
+        redundant = false;
+    if(withCount)
+      overwrittenCount[state] = true;
+    if(redundant)
+      redundantViewportScissorChunks.insert((uint32_t)i);
+  }
+
   auto retainedFrameChunk = [&](size_t chunkIndex) {
     const SDChunk *chunk = source->chunks[chunkIndex];
     if(selectedChunks.find((uint32_t)chunkIndex) != selectedChunks.end() ||
@@ -2731,6 +2897,10 @@ RDResult VulkanReplay::WriteSingleActionCapture(const SingleActionSnapshot &snap
     const bool discardedAction =
         discardedActionChunks.find((uint32_t)chunkIndex) != discardedActionChunks.end();
     if(discardedAction)
+      return false;
+
+    if(redundantViewportScissorChunks.find((uint32_t)chunkIndex) !=
+       redundantViewportScissorChunks.end())
       return false;
 
     // Preserve state changes and synchronisation between selected draws. The action chunks of any
@@ -2840,6 +3010,73 @@ RDResult VulkanReplay::WriteSingleActionCapture(const SingleActionSnapshot &snap
     }
   }
 
+  const SDChunk *sourceRenderPassChunk = NULL;
+  if(classicRenderPass)
+  {
+    for(const SDChunk *chunk : source->chunks)
+    {
+      if(chunk->metadata.chunkID != (uint32_t)VulkanChunk::vkCreateRenderPass &&
+         chunk->metadata.chunkID != (uint32_t)VulkanChunk::vkCreateRenderPass2)
+        continue;
+
+      const SDObject *renderPass = chunk->FindChild("RenderPass");
+      if(renderPass && renderPass->AsResourceId() == snapshot.renderState.GetRenderPass())
+      {
+        sourceRenderPassChunk = chunk;
+        break;
+      }
+    }
+
+    if(sourceRenderPassChunk == NULL)
+      return RDResult(ResultCode::DataNotAvailable,
+                      "Could not locate the selected draw's render-pass creation chunk");
+  }
+
+  // The snapshot replaces the original frame's preceding writes. Its memory must therefore
+  // be restored before the retained actions, even when the source frame classified that memory
+  // as CompleteWrite. Keeping those classifications would clear valid snapshot bytes and wait
+  // for writes which were removed by the crop. ReadBeforeWrite also restores the starting bytes
+  // on every replay when a retained action writes a snapshotted buffer.
+  std::set<ResourceId> snapshotMemoryIds;
+  for(const ActionSnapshotMemory &memory : snapshot.memories)
+    snapshotMemoryIds.insert(memory.id);
+
+  rdcarray<MemRefInterval> exportedMemoryRefs;
+  std::set<ResourceId> emittedSnapshotMemoryRefs;
+  for(const SDChunk *chunk : source->chunks)
+  {
+    if(chunk->metadata.chunkID != (uint32_t)VulkanChunk::DeviceMemoryRefs)
+      continue;
+
+    const SDObject *data = chunk->FindChild("data");
+    if(data == NULL)
+      return RDResult(ResultCode::APIDataCorrupted, "Device memory references have no data array");
+
+    for(size_t refIndex = 0; refIndex < data->NumChildren(); ++refIndex)
+    {
+      const SDObject *interval = data->GetChild(refIndex);
+      const SDObject *memory = interval->FindChild("memory");
+      const SDObject *start = interval->FindChild("start");
+      const SDObject *refType = interval->FindChild("refType");
+      if(memory == NULL || start == NULL || refType == NULL)
+        return RDResult(ResultCode::APIDataCorrupted, "Device memory reference is incomplete");
+
+      const ResourceId id = memory->AsResourceId();
+      if(snapshotMemoryIds.find(id) != snapshotMemoryIds.end())
+      {
+        if(emittedSnapshotMemoryRefs.insert(id).second)
+          exportedMemoryRefs.push_back({id, 0, eFrameRef_ReadBeforeWrite});
+      }
+      else
+      {
+        exportedMemoryRefs.push_back({id, start->AsUInt64(), (FrameRefType)refType->AsUInt64()});
+      }
+    }
+  }
+  for(ResourceId id : snapshotMemoryIds)
+    if(emittedSnapshotMemoryRefs.insert(id).second)
+      exportedMemoryRefs.push_back({id, 0, eFrameRef_ReadBeforeWrite});
+
   const rdcstr tempPath = path + ".action_crop.tmp";
   FileIO::CreateParentDirectory(tempPath);
   FileIO::Delete(tempPath);
@@ -2890,6 +3127,35 @@ RDResult VulkanReplay::WriteSingleActionCapture(const SingleActionSnapshot &snap
       for(bytebuf *buffer : source->buffers)
         segment.buffers.push_back(buffer);
 
+      auto ensureSyntheticRenderPass = [&]() {
+        if(createdSyntheticRenderPass)
+          return true;
+
+        size_t missingBuffer = 0;
+        if(!HasStructuredBufferPayloads(sourceRenderPassChunk, *source, missingBuffer))
+        {
+          result = RDResult(ResultCode::DataNotAvailable,
+                            "Structured buffers required by the synthetic render pass are missing");
+          return false;
+        }
+
+        SDChunk *synthetic = sourceRenderPassChunk->Duplicate();
+        synthetic->metadata.length = 0;
+        SetStructuredResourceId(synthetic->FindChild("RenderPass"), syntheticRenderPass);
+        if(!RetainRenderPassSubpassRange(synthetic, snapshot.firstSubpass, snapshot.lastSubpass))
+        {
+          delete synthetic;
+          result = RDResult(ResultCode::APIDataCorrupted,
+                            "Could not retain the selected render-pass subpass range");
+          return false;
+        }
+
+        PatchAttachmentLoadOps(synthetic, true);
+        segment.chunks.push_back(synthetic);
+        createdSyntheticRenderPass = true;
+        return true;
+      };
+
       for(size_t i = begin; i < end; ++i)
       {
         const SDChunk *chunk = source->chunks[i];
@@ -2897,6 +3163,10 @@ RDResult VulkanReplay::WriteSingleActionCapture(const SingleActionSnapshot &snap
 
         if(system == SystemChunk::InitialContents ||
            system == SystemChunk::InitialContentsList || system == SystemChunk::CaptureBegin)
+          continue;
+
+        // Emit the rebuilt table once alongside the new initial contents.
+        if(chunk->metadata.chunkID == (uint32_t)VulkanChunk::DeviceMemoryRefs)
           continue;
 
         const bool resourceInitialisation =
@@ -2980,20 +3250,8 @@ RDResult VulkanReplay::WriteSingleActionCapture(const SingleActionSnapshot &snap
           {
             delete duplicate;
 
-            SDChunk *synthetic = chunk->Duplicate();
-            synthetic->metadata.length = 0;
-            SetStructuredResourceId(synthetic->FindChild("RenderPass"), syntheticRenderPass);
-            if(RetainRenderPassSubpassRange(synthetic, snapshot.firstSubpass,
-                                           snapshot.lastSubpass))
-            {
-              PatchAttachmentLoadOps(synthetic, true);
-              segment.chunks.push_back(synthetic);
-              createdSyntheticRenderPass = true;
-            }
-            else
-            {
-              delete synthetic;
-            }
+            if(!ensureSyntheticRenderPass())
+              return false;
             continue;
           }
         }
@@ -3005,6 +3263,9 @@ RDResult VulkanReplay::WriteSingleActionCapture(const SingleActionSnapshot &snap
           if(framebuffer && framebuffer->AsResourceId() == snapshot.renderState.GetFramebuffer())
           {
             delete duplicate;
+
+            if(!ensureSyntheticRenderPass())
+              return false;
 
             SDChunk *synthetic = chunk->Duplicate();
             synthetic->metadata.length = 0;
@@ -3027,6 +3288,14 @@ RDResult VulkanReplay::WriteSingleActionCapture(const SingleActionSnapshot &snap
             SDObject *createInfo = duplicate->FindChild("CreateInfo");
             if(createInfo)
             {
+              // A pipeline can have been created against an older compatible render pass before
+              // the captured framebuffer's render pass existed. Rewriting its handle requires
+              // emitting the synthetic render pass first, rather than retaining source order.
+              if(!ensureSyntheticRenderPass())
+              {
+                delete duplicate;
+                return false;
+              }
               SetStructuredResourceId(createInfo->FindChild("renderPass"), syntheticRenderPass);
               SDObject *subpass = createInfo->FindChild("subpass");
               if(subpass)
@@ -3109,6 +3378,13 @@ RDResult VulkanReplay::WriteSingleActionCapture(const SingleActionSnapshot &snap
                                                        resource.initialContents))
           result = ser.GetError();
       }
+    }
+
+    if(result == ResultCode::Succeeded)
+    {
+      SCOPED_SERIALISE_CHUNK(VulkanChunk::DeviceMemoryRefs, exportedMemoryRefs.byteSize() + 128);
+      if(!m_pDriver->GetResourceManager()->Serialise_DeviceMemoryRefs(ser, exportedMemoryRefs))
+        result = ser.GetError();
     }
 
     if(result == ResultCode::Succeeded)
