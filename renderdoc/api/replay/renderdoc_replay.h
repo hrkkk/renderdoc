@@ -1102,13 +1102,31 @@ snapshot the API state immediately before an action and serialise that state int
 )");
   virtual ResultDetails SaveSingleActionCapture(uint32_t eventId, const rdcstr &path) = 0;
 
-  DOCUMENT(R"(Create a standalone capture containing every draw in a continuous event range.
+  DOCUMENT(R"(Create a standalone capture of the complete command-buffer execution containing an action.
 
-The first and last events must identify exportable draws in the same Vulkan render pass. Draws in
-intermediate subpasses are included automatically.
+This operation is currently implemented for local Vulkan replay only. Unlike range export, it
+explicitly includes commands before and after the selected action.
 
-:param int firstEventId: The event ID of the first draw to export.
-:param int lastEventId: The event ID of the last draw to export.
+:param int eventId: An action in the command-buffer execution to export.
+:param str path: The output capture path.
+:return: The result of the operation.
+:rtype: ResultDetails
+)");
+  virtual ResultDetails SaveCommandBufferCapture(uint32_t eventId, const rdcstr &path) = 0;
+
+  DOCUMENT(R"(Create a standalone capture containing a continuous action range.
+
+The endpoints must identify executable actions in the Vulkan replay event order. The range may cross
+command buffers, submissions and queues. Intervening commands, synchronization-only command buffers,
+and necessary incoming state and pass boundaries are retained. Resource contents are snapshotted once
+at the beginning of the entire range. Partial boundary command buffers are not expanded to whole ones.
+
+Queue and semaphore metadata use RenderDoc's replay synchronization rules, which serialize queue
+changes instead of issuing captured semaphore waits to the device. This is not a native concurrent
+Vulkan workload export. Existing unsupported resource and command types still report an error.
+
+:param int firstEventId: The event ID of the first action to export.
+:param int lastEventId: The event ID of the last action to export.
 :param str path: The path where the new ``.rdc`` file will be written.
 :return: The result of the operation.
 :rtype: ResultDetails

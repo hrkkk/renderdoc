@@ -34,6 +34,8 @@ namespace ResourceIDGen
 {
 // the only function allowed access to ResourceId internals, for allocating a new ID
 ResourceId GetNewUniqueID();
+// Allocate in an output capture's namespace, without changing the live replay ID counter.
+ResourceId GetNextCaptureID(ResourceId previous);
 };
 #endif
 
@@ -79,6 +81,7 @@ private:
 
 #ifdef RENDERDOC_EXPORTS
   friend ResourceId ResourceIDGen::GetNewUniqueID();
+  friend ResourceId ResourceIDGen::GetNextCaptureID(ResourceId previous);
   friend struct std::hash<ResourceId>;
 #endif
 };

@@ -37,6 +37,7 @@
 #include <QRegularExpression>
 #include <QRegularExpressionMatch>
 #include <QScrollBar>
+#include <QSet>
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QSortFilterProxyModel>
@@ -5647,44 +5648,140 @@ void EventBrowser::events_contextMenu(const QPoint &pos)
   contextMenu.addAction(&selectCols);
 
   const bool eventContextMenu = sender() == ui->events;
-  const ActionDescription *selectedAction =
-      eventContextMenu && index.isValid() ? m_Ctx.GetAction(GetSelectedEID(index)) : NULL;
   const ActionFlags exportable = ActionFlags::Drawcall | ActionFlags::MeshDispatch |
                                  ActionFlags::Dispatch | ActionFlags::Copy | ActionFlags::Resolve |
                                  ActionFlags::Clear;
-  QList<uint32_t> selectedDrawEvents;
+  QSet<uint32_t> selectedEvents;
+  QSet<uint32_t> contextEvents;
+  QModelIndexList exportRows;
+  // Use the source model so selecting a group includes collapsed and filtered-out events too.
+  // ROLE_EXACT_ACTION distinguishes an action from the API state rows leading up to it.
+  std::function<void(const QModelIndex &, QSet<uint32_t> &)> collectEvents =
+      [&](const QModelIndex &row, QSet<uint32_t> &events) {
+    if(!row.isValid())
+      return;
+    const ActionDescription *action =
+        (const ActionDescription *)row.data(ROLE_EXACT_ACTION).toULongLong();
+    if(action && action->flags & exportable)
+      events.insert(action->eventId);
+    for(int child = 0; child < m_Model->rowCount(row); ++child)
+      collectEvents(m_Model->index(child, COL_NAME, row), events);
+  };
+
   if(eventContextMenu && index.isValid())
   {
+    const QModelIndex contextRow =
+        m_FilterModel->mapToSource(index.sibling(index.row(), COL_NAME));
+    collectEvents(contextRow, contextEvents);
+
     const QModelIndexList rows = ui->events->selectionModel()->selectedRows(COL_EID);
+    bool contextInSelection = false;
     for(const QModelIndex &row : rows)
     {
-      const ActionDescription *action = m_Ctx.GetAction(GetSelectedEID(row));
-      if(action && action->flags & (ActionFlags::Drawcall | ActionFlags::MeshDispatch) &&
-         !(action->flags & (ActionFlags::MultiAction | ActionFlags::Indirect)) &&
-         !selectedDrawEvents.contains(action->eventId))
-        selectedDrawEvents.push_back(action->eventId);
+      const QModelIndex sourceRow =
+          m_FilterModel->mapToSource(row.sibling(row.row(), COL_NAME));
+      exportRows.push_back(sourceRow);
+      collectEvents(sourceRow, selectedEvents);
+      // A child of a selected group already belongs to that selection, even if collapsed
+      // children were never individually selected in the view.
+      for(QModelIndex ancestor = contextRow; ancestor.isValid(); ancestor = ancestor.parent())
+        if(ancestor == sourceRow)
+          contextInSelection = true;
+    }
+
+    // A context click outside the selection addresses only the clicked row or its whole group.
+    if(!contextInSelection)
+    {
+      selectedEvents = contextEvents;
+      exportRows.clear();
+      exportRows.push_back(contextRow);
     }
   }
 
-  // A context click outside the existing selection addresses only the clicked row. Do not export
-  // a stale multi-selection when the user right-clicks a different action.
-  if(selectedAction && !selectedDrawEvents.contains(selectedAction->eventId))
-    selectedDrawEvents.clear();
+  QList<uint32_t> selectedActionEvents = selectedEvents.values();
+  std::sort(selectedActionEvents.begin(), selectedActionEvents.end());
+  // A selected command-buffer group means its complete recording, including commands before
+  // and after its executable actions. This also handles buffers with just one executable action.
+  bool wholeCommandBuffer = false;
+  for(const QModelIndex &row : exportRows)
+  {
+    const ActionDescription *action =
+        (const ActionDescription *)row.data(ROLE_EXACT_ACTION).toULongLong();
+    if(action && action->flags & ActionFlags::CommandBufferBoundary && m_Model->rowCount(row) > 0)
+    {
+      QSet<uint32_t> groupEvents;
+      collectEvents(row, groupEvents);
+      if(!groupEvents.empty() && groupEvents == selectedEvents)
+        wholeCommandBuffer = true;
+    }
+  }
+  // Single-action exports display only the selected EID. Range and whole-command-buffer exports
+  // display the original command-buffer boundaries that the writer retains around those actions.
+  // Never pass these boundary EIDs to the action-export APIs as executable endpoints.
+  uint32_t exportedFirstEvent = 0;
+  uint32_t exportedLastEvent = 0;
+  if(!selectedActionEvents.empty())
+  {
+    exportedFirstEvent = selectedActionEvents.front();
+    exportedLastEvent = selectedActionEvents.back();
+    rdcarray<const ActionDescription *> actions;
+    std::function<void(const rdcarray<ActionDescription> &)> gatherActions =
+        [&](const rdcarray<ActionDescription> &list) {
+      for(const ActionDescription &action : list)
+      {
+        if(!action.IsFakeMarker())
+          actions.push_back(&action);
+        gatherActions(action.children);
+      }
+    };
+    gatherActions(m_Ctx.CurRootActions());
+    std::sort(actions.begin(), actions.end(),
+              [](const ActionDescription *a, const ActionDescription *b) {
+      return a->eventId < b->eventId;
+    });
 
-  if(selectedAction && selectedDrawEvents.empty() &&
-     selectedAction->flags & (ActionFlags::Drawcall | ActionFlags::MeshDispatch) &&
-     !(selectedAction->flags & (ActionFlags::MultiAction | ActionFlags::Indirect)))
-    selectedDrawEvents.push_back(selectedAction->eventId);
+    struct ExportCommandBufferRange
+    {
+      uint32_t beginEvent;
+      bool retained;
+    };
+    QList<ExportCommandBufferRange> commandBuffers;
+    for(const ActionDescription *action : actions)
+    {
+      const bool commandBufferBoundary = bool(action->flags & ActionFlags::CommandBufferBoundary);
+      if(commandBufferBoundary && action->flags & ActionFlags::BeginPass)
+        commandBuffers.push_back({action->eventId, false});
 
-  std::sort(selectedDrawEvents.begin(), selectedDrawEvents.end());
-  if(selectedDrawEvents.size() > 1)
-    exportSingleAction.setText(tr("Export Draw Range as RDC..."));
+      // The export range includes every executable action between the selected endpoints, not
+      // just individually selected rows. Mark enclosing primary/secondary scopes as retained.
+      if(action->eventId >= selectedActionEvents.front() &&
+         action->eventId <= selectedActionEvents.back() && action->flags & exportable)
+        for(ExportCommandBufferRange &commandBuffer : commandBuffers)
+          commandBuffer.retained = true;
 
-  const bool singleExportable = selectedAction && (selectedAction->flags & exportable) &&
-                                !(selectedAction->flags &
-                                  (ActionFlags::MultiAction | ActionFlags::Indirect));
+      if(commandBufferBoundary && action->flags & ActionFlags::EndPass && !commandBuffers.empty())
+      {
+        const ExportCommandBufferRange commandBuffer = commandBuffers.takeLast();
+        if(commandBuffer.retained && (selectedActionEvents.size() > 1 || wholeCommandBuffer))
+        {
+          exportedFirstEvent = qMin(exportedFirstEvent, commandBuffer.beginEvent);
+          exportedLastEvent = qMax(exportedLastEvent, action->eventId);
+        }
+      }
+    }
+  }
+  const QString exportedRange = exportedFirstEvent == exportedLastEvent
+                                    ? tr("EID %1").arg(exportedFirstEvent)
+                                    : tr("EID %1-%2").arg(exportedFirstEvent).arg(exportedLastEvent);
+  if(!selectedActionEvents.empty())
+    exportSingleAction.setText(
+        (selectedActionEvents.size() > 1 || wholeCommandBuffer
+             ? tr("Export Selected Range as RDC (%1)...")
+             : tr("Export Action as RDC (%1)..."))
+            .arg(exportedRange));
+
   const bool canExportAction = m_Ctx.APIProps().pipelineType == GraphicsAPI::Vulkan &&
-                               (selectedDrawEvents.size() > 1 || singleExportable);
+                               !selectedActionEvents.empty();
 
   contextMenu.addAction(&exportSingleAction);
   exportSingleAction.setEnabled(canExportAction);
@@ -5709,21 +5806,24 @@ void EventBrowser::events_contextMenu(const QPoint &pos)
   QObject::connect(&selectCols, &QAction::triggered, this, &EventBrowser::on_colSelect_clicked);
 
   QObject::connect(&exportSingleAction, &QAction::triggered,
-                   [this, selectedAction, selectedDrawEvents]() {
-    if(selectedAction == NULL)
+                   [this, selectedActionEvents, wholeCommandBuffer, exportedFirstEvent,
+                    exportedLastEvent, exportedRange]() {
+    if(selectedActionEvents.empty())
       return;
 
-    const bool range = selectedDrawEvents.size() > 1;
-    const uint32_t firstEventId = range ? selectedDrawEvents.front() : selectedAction->eventId;
-    const uint32_t lastEventId = range ? selectedDrawEvents.back() : selectedAction->eventId;
+    const bool range = selectedActionEvents.size() > 1 || wholeCommandBuffer;
+    const uint32_t firstEventId = selectedActionEvents.front();
+    const uint32_t lastEventId = selectedActionEvents.back();
 
     QFileInfo captureInfo(m_Ctx.GetCaptureFilename());
-    QString suffix = range ? QFormatStr("eid%1-%2").arg(firstEventId).arg(lastEventId)
-                           : QFormatStr("eid%1").arg(firstEventId);
+    QString suffix = exportedFirstEvent != exportedLastEvent
+                         ? QFormatStr("eid%1-%2").arg(exportedFirstEvent).arg(exportedLastEvent)
+                         : QFormatStr("eid%1").arg(exportedFirstEvent);
     QString suggested = captureInfo.dir().filePath(
         QFormatStr("%1_%2.rdc").arg(captureInfo.completeBaseName()).arg(suffix));
     QString filename = RDDialog::getSaveFileName(
-        this, range ? tr("Export Draw Range as RDC") : tr("Export Action as RDC"), suggested,
+        this, (range ? tr("Export Selected Range as RDC (%1)") : tr("Export Action as RDC (%1)"))
+                  .arg(exportedRange), suggested,
         tr("RenderDoc captures (*.rdc)"));
 
     if(filename.isEmpty())
@@ -5733,17 +5833,20 @@ void EventBrowser::events_contextMenu(const QPoint &pos)
       filename += lit(".rdc");
 
     m_Ctx.Replay().AsyncInvoke(
-        [this, firstEventId, lastEventId, range, filename](IReplayController *r) {
-      ResultDetails result = range
+        [this, firstEventId, lastEventId, range, wholeCommandBuffer, exportedRange,
+         filename](IReplayController *r) {
+      ResultDetails result = wholeCommandBuffer
+                                 ? r->SaveCommandBufferCapture(firstEventId, filename)
+                                 : range
                                  ? r->SaveActionRangeCapture(firstEventId, lastEventId, filename)
                                  : r->SaveSingleActionCapture(firstEventId, filename);
       const bool success = result.OK();
       const QString message = result.Message();
 
-      GUIInvoke::call(this, [this, success, filename, message]() {
+      GUIInvoke::call(this, [this, success, filename, message, exportedRange]() {
         if(success)
           RDDialog::information(this, tr("Action export complete"),
-                                tr("Saved the action capture to %1").arg(filename));
+                                tr("Saved %1 to %2").arg(exportedRange).arg(filename));
         else
           RDDialog::critical(this, tr("Action export failed"), message);
       });

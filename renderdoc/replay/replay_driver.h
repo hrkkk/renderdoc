@@ -255,6 +255,12 @@ public:
 class IReplayDriver : public IRemoteDriver
 {
 public:
+  virtual RDResult CreateCommandBufferCapture(uint32_t eventId, const rdcstr &path)
+  {
+    return RDResult(ResultCode::APIUnsupported,
+                    "This replay driver does not support command-buffer capture export");
+  }
+
   virtual bool IsRemoteProxy() = 0;
 
   virtual IReplayDriver *MakeDummyDriver() = 0;

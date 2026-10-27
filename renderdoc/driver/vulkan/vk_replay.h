@@ -24,6 +24,8 @@
 
 #pragma once
 
+#include <set>
+
 #include "api/replay/renderdoc_replay.h"
 #include "core/core.h"
 #include "replay/replay_driver.h"
@@ -373,6 +375,7 @@ public:
   void ReplayLog(uint32_t endEventID, ReplayLogType replayType);
   SDFile *GetStructuredFile();
   RDResult CreateSingleActionCapture(uint32_t eventId, const rdcstr &path);
+  RDResult CreateCommandBufferCapture(uint32_t eventId, const rdcstr &path);
   RDResult CreateActionRangeCapture(uint32_t firstEventId, uint32_t lastEventId,
                                     const rdcstr &path);
 
@@ -542,7 +545,23 @@ private:
 
   struct SingleActionSnapshot
   {
+    struct ImageLayoutOverride
+    {
+      ResourceId image;
+      ImageSubresourceRange range;
+      VkImageLayout layout;
+    };
+    bool commandRange = false;
+    bool wholeCommandBuffer = false;
+    std::set<uint32_t> retainedChunks;
+    std::set<uint32_t> queueSubmitChunks;
+    rdcarray<ImageLayoutOverride> initialImageLayouts;
+    SDFile rangePatches;
+    std::map<uint32_t, uint32_t> replacementChunks;
+    std::map<uint32_t, rdcarray<uint32_t>> extraInitialisation;
+    std::map<uint32_t, uint32_t> initialisationDependencies;
     uint32_t eventId = 0;
+    uint32_t snapshotEventId = 0;
     uint32_t lastEventId = 0;
     uint32_t firstSubpass = 0;
     uint32_t lastSubpass = 0;
@@ -561,10 +580,13 @@ private:
                                      bool captureContents = true, bool fetchFeedback = true);
   RDResult AddActionSnapshotResource(uint32_t eventId, ResourceId id,
                                      SingleActionSnapshot &snapshot);
-  RDResult BuildActionRangeSnapshot(uint32_t firstEventId, uint32_t lastEventId,
-                                    SingleActionSnapshot &snapshot);
   RDResult CaptureActionSnapshotResources(uint32_t eventId, SingleActionSnapshot &snapshot);
   RDResult PackImageInitialContents(ActionSnapshotResource &resource);
+  RDResult BuildCommandRangeSnapshot(uint32_t firstEventId, uint32_t lastEventId,
+                                    bool wholeCommandBuffer, SingleActionSnapshot &snapshot,
+                                    bool captureContents = true, ResourceId *lastGeneratedId = NULL);
+  RDResult BuildExecutionRangeSnapshot(uint32_t firstEventId, uint32_t lastEventId,
+                                      SingleActionSnapshot &snapshot);
   RDResult WriteSingleActionCapture(const SingleActionSnapshot &snapshot, const rdcstr &path);
 
   bool FetchShaderFeedback(uint32_t eventId);

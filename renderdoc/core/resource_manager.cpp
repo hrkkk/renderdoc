@@ -39,6 +39,14 @@ ResourceId GetNewUniqueID()
   return ret;
 }
 
+ResourceId GetNextCaptureID(ResourceId previous)
+{
+  ResourceId ret;
+  RDCASSERT(previous.id < 999999999999999999ULL);
+  ret.id = previous.id + 1;
+  return ret;
+}
+
 bool IsReplayOnlyID(ResourceId id)
 {
   return baseReplayID < id || (id == ResourceId());

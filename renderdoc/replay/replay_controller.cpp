@@ -1489,19 +1489,32 @@ ResultDetails ReplayController::SaveActionRangeCapture(uint32_t firstEventId, ui
 
   ActionDescription *first = GetActionByEID(firstEventId);
   ActionDescription *last = GetActionByEID(lastEventId);
-  const ActionFlags draws = ActionFlags::Drawcall | ActionFlags::MeshDispatch;
-  if(first == NULL || last == NULL || !(first->flags & draws) || !(last->flags & draws) ||
+  const ActionFlags actions = ActionFlags::Drawcall | ActionFlags::MeshDispatch |
+                               ActionFlags::Dispatch | ActionFlags::Copy | ActionFlags::Resolve |
+                               ActionFlags::Clear;
+  if(first == NULL || last == NULL || !(first->flags & actions) || !(last->flags & actions) ||
      first->flags & (ActionFlags::MultiAction | ActionFlags::Indirect) ||
      last->flags & (ActionFlags::MultiAction | ActionFlags::Indirect))
   {
     return RDResult(ResultCode::InvalidParameter,
-                    "The action range endpoints must be direct Vulkan draw actions");
+                    "The action range endpoints must be direct executable Vulkan actions");
   }
 
   RDResult result = m_pDevice->CreateActionRangeCapture(firstEventId, lastEventId, path);
 
   SetFrameEvent(m_EventID, true);
 
+  return result;
+}
+
+ResultDetails ReplayController::SaveCommandBufferCapture(uint32_t eventId, const rdcstr &path)
+{
+  CHECK_REPLAY_THREAD();
+  if(path.empty() || GetActionByEID(eventId) == NULL)
+    return RDResult(ResultCode::InvalidParameter, "Select an action and a non-empty output path");
+
+  RDResult result = m_pDevice->CreateCommandBufferCapture(eventId, path);
+  SetFrameEvent(m_EventID, true);
   return result;
 }
 
